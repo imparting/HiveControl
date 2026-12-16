@@ -407,14 +407,48 @@ fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
             development.is_file().then_some(development)
         })?;
     match WindowsKm04Backend::open(dll, None) {
-        Ok(backend) => {
-            let sink = Km04Sink::new(
-                backend,
-                DisplayGeometry {
-                    width: u32::from(mode.width),
-                    height: u32::from(mode.height),
-                },
+        Ok(mut backend) => {
+            let geometry = DisplayGeometry {
+                width: u32::from(mode.width),
+                height: u32::from(mode.height),
+            };
+            match backend.configure_absolute_screen(geometry.width as i32, geometry.height as i32) {
+                Ok(true) => {
+                    let _ = hive_service::logging::append_event(
+                        hive_service::logging::AGENT_LOG_FILE,
+                        "info",
+                        "km04_absolute_ready",
+                        &format!("{}x{}", geometry.width, geometry.height),
+                    );
+                }
+                Ok(false) => {
+                    let _ = hive_service::logging::append_event(
+                        hive_service::logging::AGENT_LOG_FILE,
+                        "warn",
+                        "km04_absolute_unsupported",
+                        "SDK rejected client screen resolution; using relative fallback",
+                    );
+                }
+                Err(error) => {
+                    let _ = hive_service::logging::append_event(
+                        hive_service::logging::AGENT_LOG_FILE,
+                        "error",
+                        "km04_config_failed",
+                        &error.to_string(),
+                    );
+                    eprintln!("KM04 HardwareSink configuration failed: {error}");
+                    return None;
+                }
+            }
+            let model = backend.model().unwrap_or_default();
+            let serial = backend.serial_number().unwrap_or_default();
+            let _ = hive_service::logging::append_event(
+                hive_service::logging::AGENT_LOG_FILE,
+                "info",
+                "km04_ready",
+                &format!("model={model} serial={serial}"),
             );
+            let sink = Km04Sink::new(backend, geometry);
             Some(Arc::new(sink))
         }
         Err(error) => {
