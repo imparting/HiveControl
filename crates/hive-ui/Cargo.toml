@@ -1,0 +1,25 @@
+[package]
+name = "hive-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+futures = "0.3"
+gpui-kit = "=0.12.0"
+hive-console = { path = "../hive-console" }
+hive-input = { path = "../hive-input" }
+hive-protocol = { path = "../hive-protocol" }
+hive-transport = { path = "../hive-transport" }
+hive-service = { path = "../hive-service" }
+hive-session = { path = "../hive-session" }
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

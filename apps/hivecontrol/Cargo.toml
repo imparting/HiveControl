@@ -1,0 +1,26 @@
+[package]
+name = "hivecontrol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hive-clipboard = { path = "../../crates/hive-clipboard" }
+hive-console = { path = "../../crates/hive-console" }
+hive-media = { path = "../../crates/hive-media" }
+hive-protocol = { path = "../../crates/hive-protocol" }
+hive-sinks = { path = "../../crates/hive-sinks" }
+hive-service = { path = "../../crates/hive-service" }
+hive-transport = { path = "../../crates/hive-transport" }
+hive-ui = { path = "../../crates/hive-ui" }
+hive-video = { path = "../../crates/hive-video" }
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+] }

@@ -1,0 +1,10 @@
+[package]
+name = "hive-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hive-protocol = { path = "../hive-protocol" }
+thiserror.workspace = true
+uuid.workspace = true

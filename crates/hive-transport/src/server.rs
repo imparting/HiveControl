@@ -1,0 +1,1434 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hive_protocol::control::{
+    decode_control, encode_control, ControlEnvelope, ControlMessage, ControlReject,
+};
+use hive_protocol::frame::Frame;
+use hive_protocol::input::{decode_tcp_event, decode_udp_event, InputEvent};
+use hive_protocol::sink::{SinkSelection, SinkStatus};
+use hive_protocol::udp::{
+    decode_datagram, encode_datagram, Datagram, U_HELLO, U_NACK, U_SYNC, U_SYNC_ACK,
+};
+use hive_protocol::video::{negotiate, DisplayMode, VideoProfile};
+use hive_protocol::{HostId, LeaseEpoch, BYE_REPLACED, PROTOCOL_VERSION, T_BYE, T_HIVE};
+use hive_session::lease::{ClaimDecision, ConfirmOutcome, Coordinator, MachineRoleLock, RoleGuard};
+use hive_sinks::{InputSink, SinkControl};
+use hive_video::{decode_nack_datagram, EncodedVideoFrame, Nack, VideoSender};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
+use uuid::Uuid;
+
+use crate::{read_frame, write_frame, TransportError};
+
+const FORCE_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+pub struct AgentVideoSource {
+    pub frames: broadcast::Sender<EncodedVideoFrame>,
+    pub request_keyframe: Arc<dyn Fn() + Send + Sync>,
+    pub set_profile: Arc<dyn Fn(VideoProfile) + Send + Sync>,
+}
+
+impl AgentVideoSource {
+    pub fn new(frames: broadcast::Sender<EncodedVideoFrame>) -> Self {
+        Self {
+            frames,
+            request_keyframe: Arc::new(|| {}),
+            set_profile: Arc::new(|_| {}),
+        }
+    }
+
+    pub fn with_callbacks(
+        frames: broadcast::Sender<EncodedVideoFrame>,
+        request_keyframe: Arc<dyn Fn() + Send + Sync>,
+        set_profile: Arc<dyn Fn(VideoProfile) + Send + Sync>,
+    ) -> Self {
+        Self {
+            frames,
+            request_keyframe,
+            set_profile,
+        }
+    }
+}
+
+pub trait AgentLogger: Send + Sync {
+    fn log(&self, level: &str, event: &str, detail: &str);
+}
+
+fn agent_log(config: &AgentConfig, level: &str, event: &str, detail: &str) {
+    if let Some(logger) = &config.logger {
+        logger.log(level, event, detail);
+    }
+}
+pub trait DisplayControl: Send + Sync {
+    fn modes(&self) -> Result<(DisplayMode, Vec<DisplayMode>), String>;
+    fn apply(&self, target: &DisplayMode) -> Result<(DisplayMode, DisplayMode), String>;
+    fn restore(&self, previous: &DisplayMode) -> Result<(), String>;
+}
+
+pub trait ClipboardAccess: Send + Sync {
+    fn read_text(&self) -> Result<Option<String>, String>;
+    fn write_text(&self, text: &str) -> Result<(), String>;
+    fn sequence(&self) -> u32;
+}
+#[derive(Default)]
+struct DisplayRollback {
+    generation: u64,
+    previous: Option<DisplayMode>,
+}
+#[derive(Clone)]
+pub struct AgentConfig {
+    pub agent_id: Uuid,
+    pub password: String,
+    pub sink: Arc<dyn InputSink>,
+    pub sink_control: Option<Arc<dyn SinkControl>>,
+    pub display_control: Option<Arc<dyn DisplayControl>>,
+    pub display_rollback_ms: u32,
+    pub clipboard: Option<Arc<dyn ClipboardAccess>>,
+    pub display: DisplayMode,
+    pub video_source: Option<AgentVideoSource>,
+    pub machine_role: Option<Arc<dyn MachineRoleLock>>,
+    pub logger: Option<Arc<dyn AgentLogger>>,
+}
+
+enum PeerCommand {
+    PrepareTakeover(oneshot::Sender<bool>),
+    UdpHello(SocketAddr),
+    VideoNack(Nack),
+    Kicked,
+}
+
+enum VideoCommand {
+    Endpoint(SocketAddr),
+    Retransmit(Nack),
+    Stop,
+}
+
+struct ActivePeer {
+    host_id: HostId,
+    epoch: LeaseEpoch,
+    commands: mpsc::Sender<PeerCommand>,
+    udp_token: u32,
+    source_ip: IpAddr,
+}
+
+struct AgentRuntime {
+    coordinator: Mutex<Coordinator>,
+    active: Mutex<Option<ActivePeer>>,
+    role_guard: Mutex<Option<(LeaseEpoch, RoleGuard)>>,
+    input_fenced: AtomicBool,
+}
+
+impl AgentRuntime {
+    fn new() -> Self {
+        Self {
+            coordinator: Mutex::new(Coordinator::new()),
+            active: Mutex::new(None),
+            role_guard: Mutex::new(None),
+            input_fenced: AtomicBool::new(false),
+        }
+    }
+
+    fn register_active(
+        &self,
+        host_id: HostId,
+        epoch: LeaseEpoch,
+        commands: mpsc::Sender<PeerCommand>,
+        udp_token: u32,
+        source_ip: IpAddr,
+    ) {
+        *self.active.lock().unwrap() = Some(ActivePeer {
+            host_id,
+            epoch,
+            commands,
+            udp_token,
+            source_ip,
+        });
+        self.input_fenced.store(false, Ordering::SeqCst);
+    }
+
+    fn has_role_guard(&self) -> bool {
+        self.role_guard.lock().unwrap().is_some()
+    }
+
+    fn install_role_guard(&self, epoch: LeaseEpoch, guard: RoleGuard) {
+        *self.role_guard.lock().unwrap() = Some((epoch, guard));
+    }
+
+    fn update_role_epoch(&self, old: LeaseEpoch, new: LeaseEpoch) {
+        let mut guard = self.role_guard.lock().unwrap();
+        if guard.as_ref().is_some_and(|(epoch, _)| *epoch == old) {
+            guard.as_mut().unwrap().0 = new;
+        }
+    }
+
+    fn remove_role_guard_if(&self, epoch: LeaseEpoch) {
+        let mut guard = self.role_guard.lock().unwrap();
+        if guard.as_ref().is_some_and(|(current, _)| *current == epoch) {
+            *guard = None;
+        }
+    }
+
+    async fn prepare_force_takeover(&self, old_epoch: LeaseEpoch) -> Result<(), ForceError> {
+        self.input_fenced.store(true, Ordering::SeqCst);
+        let commands = self
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|peer| peer.epoch == old_epoch)
+            .map(|peer| peer.commands.clone())
+            .ok_or(ForceError::NoActivePeer)?;
+        let (reply, result) = oneshot::channel();
+        if commands
+            .send(PeerCommand::PrepareTakeover(reply))
+            .await
+            .is_err()
+        {
+            self.input_fenced.store(false, Ordering::SeqCst);
+            return Err(ForceError::UnreachablePeer);
+        }
+        match tokio::time::timeout(FORCE_RELEASE_TIMEOUT, result).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => {
+                self.input_fenced.store(false, Ordering::SeqCst);
+                Err(ForceError::ReleaseFailed)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.input_fenced.store(false, Ordering::SeqCst);
+                Err(ForceError::UnreachablePeer)
+            }
+        }
+    }
+
+    fn finish_force_takeover(
+        &self,
+        old_epoch: LeaseEpoch,
+        new_host: HostId,
+        new_epoch: LeaseEpoch,
+        commands: mpsc::Sender<PeerCommand>,
+        udp_token: u32,
+        source_ip: IpAddr,
+    ) -> Option<mpsc::Sender<PeerCommand>> {
+        let mut active = self.active.lock().unwrap();
+        let old = active.take().filter(|peer| peer.epoch == old_epoch);
+        *active = Some(ActivePeer {
+            host_id: new_host,
+            epoch: new_epoch,
+            commands,
+            udp_token,
+            source_ip,
+        });
+        self.input_fenced.store(false, Ordering::SeqCst);
+        drop(active);
+        self.update_role_epoch(old_epoch, new_epoch);
+        old.map(|peer| peer.commands)
+    }
+
+    fn udp_controller(&self, token: u32, source_ip: IpAddr) -> Option<(HostId, LeaseEpoch)> {
+        let active = self.active.lock().unwrap();
+        active
+            .as_ref()
+            .filter(|peer| peer.udp_token == token && peer.source_ip == source_ip)
+            .map(|peer| (peer.host_id, peer.epoch))
+    }
+
+    fn peer_sender(&self, token: u32, source_ip: IpAddr) -> Option<mpsc::Sender<PeerCommand>> {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|peer| peer.udp_token == token && peer.source_ip == source_ip)
+            .map(|peer| peer.commands.clone())
+    }
+    fn remove_active_if(&self, epoch: LeaseEpoch) {
+        let mut active = self.active.lock().unwrap();
+        if active.as_ref().is_some_and(|peer| peer.epoch == epoch) {
+            *active = None;
+        }
+    }
+}
+#[derive(Debug)]
+enum ForceError {
+    NoActivePeer,
+    UnreachablePeer,
+    ReleaseFailed,
+}
+
+impl ForceError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::NoActivePeer | Self::UnreachablePeer => "force_old_peer_unreachable",
+            Self::ReleaseFailed => "force_release_failed",
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            Self::NoActivePeer | Self::UnreachablePeer => {
+                "the previous controller did not acknowledge the takeover request"
+            }
+            Self::ReleaseFailed => "the previous controller could not confirm release of all input",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ConnectionSender {
+    writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+}
+
+impl ConnectionSender {
+    fn new(writer: OwnedWriteHalf) -> Self {
+        Self {
+            writer: Arc::new(AsyncMutex::new(writer)),
+        }
+    }
+
+    async fn send_frame(&self, frame: &Frame) -> Result<(), TransportError> {
+        let mut writer = self.writer.lock().await;
+        write_frame(&mut *writer, frame).await
+    }
+
+    async fn send_control(
+        &self,
+        request_id: u32,
+        message: ControlMessage,
+    ) -> Result<(), TransportError> {
+        let payload = encode_control(&ControlEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id,
+            message,
+        })?;
+        self.send_frame(&Frame {
+            kind: T_HIVE,
+            payload,
+        })
+        .await
+    }
+
+    async fn send_error(
+        &self,
+        request_id: u32,
+        code: &str,
+        message: &str,
+    ) -> Result<(), TransportError> {
+        self.send_control(
+            request_id,
+            ControlMessage::Error {
+                code: code.into(),
+                message: message.into(),
+            },
+        )
+        .await
+    }
+
+    async fn send_bye(&self) -> Result<(), TransportError> {
+        self.send_frame(&Frame {
+            kind: T_BYE,
+            payload: vec![BYE_REPLACED],
+        })
+        .await
+    }
+}
+
+pub async fn serve_agent(listener: TcpListener, config: AgentConfig) -> Result<(), TransportError> {
+    let bind_ip = listener.local_addr()?.ip();
+    let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    serve_agent_with_udp(listener, Arc::new(udp), config).await
+}
+
+pub async fn serve_agent_with_udp(
+    listener: TcpListener,
+    udp: Arc<UdpSocket>,
+    config: AgentConfig,
+) -> Result<(), TransportError> {
+    let runtime = Arc::new(AgentRuntime::new());
+    let udp_port = udp.local_addr()?.port();
+    let mut datagram = [0u8; 2048];
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, source) = accepted?;
+                let config = config.clone();
+                let runtime = runtime.clone();
+                let media = udp.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, source.ip(), udp_port, media, config, runtime).await;
+                });
+            }
+            received = udp.recv_from(&mut datagram) => {
+                // Windows reports ICMP port-unreachable from a closed viewer as
+                // WSAECONNRESET on the next receive. It belongs to one session and
+                // must never terminate the Agent listener.
+                if let Ok((length, source)) = received {
+                    handle_udp_datagram(
+                        &datagram[..length],
+                        source,
+                        &udp,
+                        &runtime,
+                        &config.sink,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_udp_datagram(
+    bytes: &[u8],
+    source: SocketAddr,
+    socket: &UdpSocket,
+    runtime: &AgentRuntime,
+    sink: &Arc<dyn InputSink>,
+) {
+    let Ok(packet) = decode_datagram(bytes) else {
+        return;
+    };
+    let Some((host_id, epoch)) = runtime.udp_controller(packet.token, source.ip()) else {
+        return;
+    };
+    if runtime.input_fenced.load(Ordering::SeqCst) {
+        return;
+    }
+    if packet.kind == U_HELLO {
+        if packet.payload.len() == 4 {
+            if let Some(commands) = runtime.peer_sender(packet.token, source.ip()) {
+                let _ = commands.send(PeerCommand::UdpHello(source)).await;
+            }
+        }
+        return;
+    }
+    if packet.kind == U_NACK {
+        if let Ok(nack) = decode_nack_datagram(&packet) {
+            if let Some(commands) = runtime.peer_sender(packet.token, source.ip()) {
+                let _ = commands.send(PeerCommand::VideoNack(nack)).await;
+            }
+        }
+        return;
+    }
+    if packet.kind == U_SYNC {
+        if let Ok(reply) = encode_datagram(&Datagram {
+            flags: 0,
+            token: packet.token,
+            kind: U_SYNC_ACK,
+            payload: packet.payload.clone(),
+        }) {
+            let _ = socket.send_to(&reply, source).await;
+        }
+        return;
+    }
+    let Ok((_sequence, event)) = decode_udp_event(packet.kind, &packet.payload) else {
+        return;
+    };
+    let active = {
+        let coordinator = runtime.coordinator.lock().unwrap();
+        coordinator.is_controller(host_id, epoch)
+            && coordinator.active().is_some_and(|lease| !lease.paused)
+    };
+    if active {
+        let _ = sink.apply(&event);
+    }
+}
+async fn handle_connection(
+    stream: TcpStream,
+    source_ip: IpAddr,
+    udp_port: u16,
+    media: Arc<UdpSocket>,
+    config: AgentConfig,
+    runtime: Arc<AgentRuntime>,
+) -> Result<(), TransportError> {
+    let (mut reader, writer) = stream.into_split();
+    let sender = ConnectionSender::new(writer);
+
+    let first = read_frame(&mut reader).await?;
+    let envelope = decode_control_frame(&first)?;
+    let request_id = envelope.request_id;
+    let (host_id, host_name, password, force) = match envelope.message {
+        ControlMessage::Hello {
+            protocol,
+            host_id,
+            host_name,
+            password,
+            force,
+        } => {
+            if protocol != PROTOCOL_VERSION {
+                sender
+                    .send_control(
+                        request_id,
+                        ControlMessage::HelloAck {
+                            protocol: PROTOCOL_VERSION,
+                            accepted: false,
+                            reject: Some(ControlReject::ProtocolMismatch),
+                            agent_id: None,
+                            lease_epoch: None,
+                            udp_port: None,
+                            udp_token: None,
+                            display: None,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+            (HostId(host_id), host_name, password, force)
+        }
+        _ => {
+            return Err(TransportError::UnexpectedControl(
+                "first frame must be hello".into(),
+            ));
+        }
+    };
+
+    if password != config.password {
+        agent_log(
+            &config,
+            "warn",
+            "auth_failed",
+            "control connection rejected: bad password",
+        );
+        sender
+            .send_control(
+                request_id,
+                ControlMessage::HelloAck {
+                    protocol: PROTOCOL_VERSION,
+                    accepted: false,
+                    reject: Some(ControlReject::BadPassword),
+                    agent_id: None,
+                    lease_epoch: None,
+                    udp_port: None,
+                    udp_token: None,
+                    display: None,
+                },
+            )
+            .await?;
+        return Ok(());
+    }
+
+    let udp_token = new_udp_token();
+    let machine_host_active = config
+        .machine_role
+        .as_ref()
+        .is_some_and(|role| role.host_active().unwrap_or(true));
+    let decision = if machine_host_active {
+        ClaimDecision::RoleLockedAsHost
+    } else {
+        let mut coordinator = runtime.coordinator.lock().unwrap();
+        coordinator.request_claim(host_id, &host_name, force, now_ms())?
+    };
+    let epoch = match decision {
+        ClaimDecision::RoleLockedAsHost => {
+            agent_log(&config, "warn", "claim_rejected", "role locked as Host");
+            sender
+                .send_control(
+                    request_id,
+                    ControlMessage::HelloAck {
+                        protocol: PROTOCOL_VERSION,
+                        accepted: false,
+                        reject: Some(ControlReject::RoleLockedAsHost),
+                        agent_id: None,
+                        lease_epoch: None,
+                        udp_port: None,
+                        udp_token: None,
+                        display: None,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+        ClaimDecision::Occupied { .. } => {
+            agent_log(
+                &config,
+                "info",
+                "claim_rejected",
+                "Agent is already occupied by another controller",
+            );
+            sender
+                .send_control(
+                    request_id,
+                    ControlMessage::HelloAck {
+                        protocol: PROTOCOL_VERSION,
+                        accepted: false,
+                        reject: Some(ControlReject::Occupied),
+                        agent_id: None,
+                        lease_epoch: None,
+                        udp_port: None,
+                        udp_token: None,
+                        display: None,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+        ClaimDecision::Ready { epoch, .. } => epoch,
+    };
+
+    sender
+        .send_control(
+            request_id,
+            ControlMessage::HelloAck {
+                protocol: PROTOCOL_VERSION,
+                accepted: true,
+                reject: None,
+                agent_id: Some(config.agent_id),
+                lease_epoch: Some(epoch.0),
+                udp_port: Some(udp_port),
+                udp_token: Some(udp_token),
+                display: Some(config.display),
+            },
+        )
+        .await?;
+
+    let confirm = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader))
+        .await
+        .map_err(|_| TransportError::UnexpectedControl("claim confirmation timed out".into()))??;
+    let confirm = decode_control_frame(&confirm)?;
+    match confirm.message {
+        ControlMessage::ClaimConfirm { lease_epoch } if lease_epoch == epoch.0 => {}
+        _ => {
+            sender
+                .send_error(
+                    confirm.request_id,
+                    "invalid_claim_confirmation",
+                    "claim confirmation did not match the pending lease",
+                )
+                .await?;
+            return Ok(());
+        }
+    }
+
+    let acquired_role = if runtime.has_role_guard() {
+        None
+    } else if let Some(role) = &config.machine_role {
+        match role.acquire_agent() {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                {
+                    let mut coordinator = runtime.coordinator.lock().unwrap();
+                    coordinator.cancel_claim(epoch);
+                }
+                sender
+                    .send_error(
+                        confirm.request_id,
+                        "role_locked_as_host",
+                        &error.to_string(),
+                    )
+                    .await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let outcome = {
+        let mut coordinator = runtime.coordinator.lock().unwrap();
+        coordinator.confirm_claim(epoch, now_ms())?
+    };
+    match outcome {
+        ConfirmOutcome::Activated { .. } => {
+            if let Some(guard) = acquired_role {
+                runtime.install_role_guard(epoch, guard);
+            }
+            let (peer_tx, peer_rx) = mpsc::channel(8);
+            runtime.register_active(host_id, epoch, peer_tx, udp_token, source_ip);
+            agent_log(
+                &config,
+                "info",
+                "lease_activated",
+                &format!("host={} epoch={} force={force}", host_id.0, epoch.0),
+            );
+            sender
+                .send_control(
+                    confirm.request_id,
+                    ControlMessage::LeaseGranted {
+                        lease_epoch: epoch.0,
+                    },
+                )
+                .await?;
+            run_active_connection(
+                reader,
+                sender,
+                ActiveContext {
+                    config,
+                    runtime,
+                    host_id,
+                    epoch,
+                    udp_token,
+                    media,
+                },
+                peer_rx,
+            )
+            .await
+        }
+        ConfirmOutcome::ReleaseRequired { old, .. } => {
+            drop(acquired_role);
+            if let Err(error) = runtime.prepare_force_takeover(old.epoch).await {
+                sender
+                    .send_error(confirm.request_id, error.code(), error.message())
+                    .await?;
+                return Ok(());
+            }
+
+            let completed = {
+                let mut coordinator = runtime.coordinator.lock().unwrap();
+                coordinator.complete_takeover(epoch, old.epoch, now_ms())
+            };
+            let activated = match completed {
+                Ok(ConfirmOutcome::Activated {
+                    lease, displaced, ..
+                }) => (lease, displaced),
+                Ok(ConfirmOutcome::ReleaseRequired { .. }) => {
+                    runtime.input_fenced.store(false, Ordering::SeqCst);
+                    sender
+                        .send_error(
+                            confirm.request_id,
+                            "takeover_state_error",
+                            "the takeover did not reach the activation phase",
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    runtime.input_fenced.store(false, Ordering::SeqCst);
+                    sender
+                        .send_error(
+                            confirm.request_id,
+                            "takeover_state_error",
+                            &error.to_string(),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+            };
+
+            let (peer_tx, peer_rx) = mpsc::channel(8);
+            let old_commands = runtime
+                .finish_force_takeover(old.epoch, host_id, epoch, peer_tx, udp_token, source_ip);
+            if let Some(old_commands) = old_commands {
+                let _ = old_commands.send(PeerCommand::Kicked).await;
+            }
+            let _ = activated.1;
+            agent_log(
+                &config,
+                "info",
+                "lease_takeover",
+                &format!("host={} epoch={} force={force}", host_id.0, epoch.0),
+            );
+            sender
+                .send_control(
+                    confirm.request_id,
+                    ControlMessage::LeaseGranted {
+                        lease_epoch: epoch.0,
+                    },
+                )
+                .await?;
+            run_active_connection(
+                reader,
+                sender,
+                ActiveContext {
+                    config,
+                    runtime,
+                    host_id,
+                    epoch,
+                    udp_token,
+                    media,
+                },
+                peer_rx,
+            )
+            .await
+        }
+    }
+}
+
+struct ActiveContext {
+    config: AgentConfig,
+    runtime: Arc<AgentRuntime>,
+    host_id: HostId,
+    epoch: LeaseEpoch,
+    udp_token: u32,
+    media: Arc<UdpSocket>,
+}
+
+async fn run_active_connection(
+    mut reader: OwnedReadHalf,
+    sender: ConnectionSender,
+    context: ActiveContext,
+    mut peer_rx: mpsc::Receiver<PeerCommand>,
+) -> Result<(), TransportError> {
+    let ActiveContext {
+        config,
+        runtime,
+        host_id,
+        epoch,
+        udp_token,
+        media,
+    } = context;
+    let (video_task, video_commands) = if let Some(source) = &config.video_source {
+        let frames = source.frames.subscribe();
+        let (commands, receiver) = mpsc::channel(32);
+        let task = tokio::spawn(run_video_sender(frames, receiver, media, udp_token));
+        (Some(task), Some(commands))
+    } else {
+        (None, None)
+    };
+
+    let command_sender = sender.clone();
+    let request_keyframe = config
+        .video_source
+        .as_ref()
+        .map(|source| source.request_keyframe.clone());
+    let command_sink = config.sink.clone();
+    let command_task = tokio::spawn(async move {
+        while let Some(command) = peer_rx.recv().await {
+            match command {
+                PeerCommand::PrepareTakeover(reply) => {
+                    let safe = command_sink.release_all().is_ok();
+                    let _ = reply.send(safe);
+                }
+                PeerCommand::UdpHello(address) => {
+                    if let Some(request_keyframe) = &request_keyframe {
+                        request_keyframe();
+                    }
+                    if let Some(commands) = &video_commands {
+                        let _ = commands.send(VideoCommand::Endpoint(address)).await;
+                    }
+                }
+                PeerCommand::VideoNack(nack) => {
+                    if let Some(commands) = &video_commands {
+                        let _ = commands.send(VideoCommand::Retransmit(nack)).await;
+                    }
+                }
+                PeerCommand::Kicked => {
+                    let _ = command_sender.send_bye().await;
+                    if let Some(commands) = &video_commands {
+                        let _ = commands.send(VideoCommand::Stop).await;
+                    }
+                    return;
+                }
+            }
+        }
+    });
+
+    let display_state = Arc::new(Mutex::new(DisplayRollback::default()));
+    let result = active_loop(
+        &mut reader,
+        &sender,
+        &config,
+        &runtime,
+        host_id,
+        epoch,
+        &display_state,
+    )
+    .await;
+    command_task.abort();
+    if let Some(video_task) = video_task {
+        video_task.abort();
+    }
+    runtime.remove_active_if(epoch);
+    let disconnected = {
+        let mut coordinator = runtime.coordinator.lock().unwrap();
+        coordinator.disconnect(host_id, epoch, now_ms()).is_ok()
+    };
+    agent_log(
+        &config,
+        if result.is_ok() { "info" } else { "warn" },
+        "lease_ended",
+        &format!(
+            "host={} epoch={} released={} result={}",
+            host_id.0,
+            epoch.0,
+            disconnected,
+            match &result {
+                Ok(()) => "ok".into(),
+                Err(error) => error.to_string(),
+            }
+        ),
+    );
+    if disconnected {
+        let _ = config.sink.release_all();
+    }
+    runtime.remove_role_guard_if(epoch);
+    if let Some(previous) = take_pending_display(&display_state) {
+        if let Some(control) = &config.display_control {
+            let _ = control.restore(&previous);
+        }
+    }
+    result
+}
+
+fn take_pending_display(state: &Mutex<DisplayRollback>) -> Option<DisplayMode> {
+    let mut state = state.lock().unwrap();
+    state.generation = state.generation.wrapping_add(1);
+    state.previous.take()
+}
+
+const VIDEO_PACE_KBPS: u64 = 200_000;
+
+async fn run_video_sender(
+    mut frames: broadcast::Receiver<EncodedVideoFrame>,
+    mut commands: mpsc::Receiver<VideoCommand>,
+    socket: Arc<UdpSocket>,
+    token: u32,
+) {
+    let mut sender = VideoSender::new(token);
+    let mut endpoint: Option<SocketAddr> = None;
+    let mut next_send = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            frame = frames.recv() => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                let Some(destination) = endpoint else { continue };
+                if let Ok(packets) = sender.send_frame(frame.key, false, frame.capture_us, &frame.data) {
+                    send_paced(&socket, destination, packets, &mut next_send).await;
+                }
+            }
+            command = commands.recv() => {
+                match command {
+                    Some(VideoCommand::Endpoint(address)) => endpoint = Some(address),
+                    Some(VideoCommand::Retransmit(nack)) => {
+                        if let (Some(destination), Ok(packets)) = (endpoint, sender.retransmit(&nack)) {
+                            send_paced(&socket, destination, packets, &mut next_send).await;
+                        }
+                    }
+                    Some(VideoCommand::Stop) | None => return,
+                }
+            }
+        }
+    }
+}
+async fn active_loop(
+    reader: &mut OwnedReadHalf,
+    sender: &ConnectionSender,
+    config: &AgentConfig,
+    runtime: &Arc<AgentRuntime>,
+    host_id: HostId,
+    epoch: LeaseEpoch,
+    display_state: &Arc<Mutex<DisplayRollback>>,
+) -> Result<(), TransportError> {
+    loop {
+        let frame = match read_frame(reader).await {
+            Ok(frame) => frame,
+            Err(TransportError::ConnectionClosed) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+
+        if !controller_matches(runtime, host_id, epoch) {
+            let _ = sender.send_bye().await;
+            return Ok(());
+        }
+
+        match frame.kind {
+            T_HIVE => {
+                let control = decode_control_frame(&frame)?;
+                match control.message {
+                    ControlMessage::SetPaused {
+                        lease_epoch,
+                        paused,
+                    } if lease_epoch == epoch.0 => {
+                        if paused && config.sink.release_all().is_err() {
+                            sender
+                                .send_error(
+                                    control.request_id,
+                                    "release_failed",
+                                    "could not confirm release-all before pause",
+                                )
+                                .await?;
+                            continue;
+                        }
+                        {
+                            let mut coordinator = runtime.coordinator.lock().unwrap();
+                            let _ = coordinator.set_paused(host_id, epoch, paused, now_ms());
+                        }
+                        sender
+                            .send_control(
+                                control.request_id,
+                                ControlMessage::Paused {
+                                    lease_epoch: epoch.0,
+                                    paused,
+                                },
+                            )
+                            .await?;
+                    }
+                    ControlMessage::SetVideoProfile {
+                        lease_epoch,
+                        profile,
+                    } if lease_epoch == epoch.0 => {
+                        let display = config
+                            .display_control
+                            .as_ref()
+                            .and_then(|control| control.modes().ok().map(|(current, _)| current))
+                            .unwrap_or(config.display);
+                        match negotiate(&profile, &display) {
+                            Ok(negotiated) => {
+                                if let Some(source) = &config.video_source {
+                                    (source.set_profile)(profile);
+                                }
+                                sender
+                                    .send_control(
+                                        control.request_id,
+                                        ControlMessage::VideoProfileApplied {
+                                            lease_epoch: epoch.0,
+                                            profile,
+                                            negotiated,
+                                        },
+                                    )
+                                    .await?;
+                            }
+                            Err(error) => {
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "invalid_video_profile",
+                                        &error.to_string(),
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                    ControlMessage::SetSink {
+                        lease_epoch,
+                        selection,
+                    } if lease_epoch == epoch.0 => {
+                        let result = if let Some(control) = &config.sink_control {
+                            control.switch(selection)
+                        } else if selection == SinkSelection::Software {
+                            Ok(SinkStatus {
+                                desired: selection,
+                                active: Some(config.sink.kind()),
+                                hardware_present: false,
+                                fallback_active: false,
+                                faulted: false,
+                                error_count: 0,
+                            })
+                        } else {
+                            Err(hive_sinks::SinkError::Unavailable)
+                        };
+                        match result {
+                            Ok(status) => {
+                                agent_log(
+                                    config,
+                                    "info",
+                                    "sink_switched",
+                                    &format!(
+                                        "desired={:?} active={:?} fallback={} errors={}",
+                                        status.desired,
+                                        status.active,
+                                        status.fallback_active,
+                                        status.error_count
+                                    ),
+                                );
+                                sender
+                                    .send_control(
+                                        control.request_id,
+                                        ControlMessage::SinkStatus {
+                                            lease_epoch: epoch.0,
+                                            status,
+                                        },
+                                    )
+                                    .await?;
+                            }
+                            Err(error) => {
+                                agent_log(
+                                    config,
+                                    "error",
+                                    "sink_switch_failed",
+                                    &error.to_string(),
+                                );
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "sink_switch_failed",
+                                        &error.to_string(),
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                    ControlMessage::GetSinkStatus { lease_epoch } if lease_epoch == epoch.0 => {
+                        let status = if let Some(control) = &config.sink_control {
+                            control.status()
+                        } else {
+                            SinkStatus {
+                                desired: SinkSelection::Software,
+                                active: Some(config.sink.kind()),
+                                hardware_present: false,
+                                fallback_active: false,
+                                faulted: false,
+                                error_count: 0,
+                            }
+                        };
+                        sender
+                            .send_control(
+                                control.request_id,
+                                ControlMessage::SinkStatus {
+                                    lease_epoch: epoch.0,
+                                    status,
+                                },
+                            )
+                            .await?;
+                    }
+                    ControlMessage::RequestDisplayModes { lease_epoch }
+                        if lease_epoch == epoch.0 =>
+                    {
+                        let result = if let Some(control) = &config.display_control {
+                            control.modes()
+                        } else {
+                            Ok((config.display, vec![config.display]))
+                        };
+                        match result {
+                            Ok((current, modes)) => {
+                                sender
+                                    .send_control(
+                                        control.request_id,
+                                        ControlMessage::DisplayModes {
+                                            lease_epoch: epoch.0,
+                                            current,
+                                            modes,
+                                        },
+                                    )
+                                    .await?;
+                            }
+                            Err(message) => {
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "display_modes_failed",
+                                        &message,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                    ControlMessage::SetDisplayMode { lease_epoch, mode }
+                        if lease_epoch == epoch.0 =>
+                    {
+                        let Some(display_control) = config.display_control.clone() else {
+                            sender
+                                .send_error(
+                                    control.request_id,
+                                    "display_control_unavailable",
+                                    "this Agent has no display mode controller",
+                                )
+                                .await?;
+                            continue;
+                        };
+                        match display_control.apply(&mode) {
+                            Ok((previous, current)) => {
+                                let generation = {
+                                    let mut state = display_state.lock().unwrap();
+                                    state.generation = state.generation.wrapping_add(1);
+                                    state.previous = Some(previous);
+                                    state.generation
+                                };
+                                if config.display_rollback_ms > 0 {
+                                    let state = display_state.clone();
+                                    let control = display_control.clone();
+                                    let sender = sender.clone();
+                                    let rollback_ms = config.display_rollback_ms;
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(u64::from(
+                                            rollback_ms,
+                                        )))
+                                        .await;
+                                        let previous = {
+                                            let mut state = state.lock().unwrap();
+                                            if state.generation == generation {
+                                                state.previous.take()
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(previous) = previous {
+                                            if control.restore(&previous).is_ok() {
+                                                let _ = sender
+                                                    .send_control(
+                                                        0,
+                                                        ControlMessage::DisplayModeRolledBack {
+                                                            lease_epoch: epoch.0,
+                                                            current: previous,
+                                                        },
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    });
+                                }
+                                sender
+                                    .send_control(
+                                        control.request_id,
+                                        ControlMessage::DisplayModeApplied {
+                                            lease_epoch: epoch.0,
+                                            previous,
+                                            current,
+                                            rollback_ms: config.display_rollback_ms,
+                                        },
+                                    )
+                                    .await?;
+                            }
+                            Err(message) => {
+                                sender
+                                    .send_error(control.request_id, "display_mode_failed", &message)
+                                    .await?;
+                            }
+                        }
+                    }
+                    ControlMessage::ConfirmDisplayMode { lease_epoch }
+                        if lease_epoch == epoch.0 =>
+                    {
+                        let _ = take_pending_display(display_state);
+                        sender
+                            .send_control(
+                                control.request_id,
+                                ControlMessage::DisplayModeConfirmed {
+                                    lease_epoch: epoch.0,
+                                },
+                            )
+                            .await?;
+                    }
+                    ControlMessage::RollbackDisplayMode { lease_epoch }
+                        if lease_epoch == epoch.0 =>
+                    {
+                        let Some(previous) = take_pending_display(display_state) else {
+                            sender
+                                .send_error(
+                                    control.request_id,
+                                    "no_pending_display_change",
+                                    "there is no unconfirmed display change to roll back",
+                                )
+                                .await?;
+                            continue;
+                        };
+                        let Some(display_control) = &config.display_control else {
+                            sender
+                                .send_error(
+                                    control.request_id,
+                                    "display_control_unavailable",
+                                    "this Agent has no display mode controller",
+                                )
+                                .await?;
+                            continue;
+                        };
+                        match display_control.restore(&previous) {
+                            Ok(()) => {
+                                sender
+                                    .send_control(
+                                        control.request_id,
+                                        ControlMessage::DisplayModeRolledBack {
+                                            lease_epoch: epoch.0,
+                                            current: previous,
+                                        },
+                                    )
+                                    .await?;
+                            }
+                            Err(message) => {
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "display_rollback_failed",
+                                        &message,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                    ControlMessage::GetClipboard { lease_epoch } if lease_epoch == epoch.0 => {
+                        let (sequence, text) = if let Some(clipboard) = &config.clipboard {
+                            match clipboard.read_text() {
+                                Ok(text) => (clipboard.sequence(), text),
+                                Err(message) => {
+                                    sender
+                                        .send_error(
+                                            control.request_id,
+                                            "clipboard_read_failed",
+                                            &message,
+                                        )
+                                        .await?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            (0, None)
+                        };
+                        sender
+                            .send_control(
+                                control.request_id,
+                                ControlMessage::ClipboardText {
+                                    lease_epoch: epoch.0,
+                                    sequence,
+                                    text,
+                                },
+                            )
+                            .await?;
+                    }
+                    ControlMessage::SetClipboard { lease_epoch, text }
+                        if lease_epoch == epoch.0 =>
+                    {
+                        let Some(clipboard) = &config.clipboard else {
+                            sender
+                                .send_error(
+                                    control.request_id,
+                                    "clipboard_unavailable",
+                                    "this Agent has no clipboard bridge",
+                                )
+                                .await?;
+                            continue;
+                        };
+                        match clipboard.write_text(&text) {
+                            Ok(()) => {
+                                sender
+                                    .send_control(
+                                        control.request_id,
+                                        ControlMessage::ClipboardApplied {
+                                            lease_epoch: epoch.0,
+                                            sequence: clipboard.sequence(),
+                                        },
+                                    )
+                                    .await?;
+                            }
+                            Err(message) => {
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "clipboard_write_failed",
+                                        &message,
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                    ControlMessage::SyncBarrier { lease_epoch } if lease_epoch == epoch.0 => {
+                        sender
+                            .send_control(
+                                control.request_id,
+                                ControlMessage::SyncAck {
+                                    lease_epoch: epoch.0,
+                                },
+                            )
+                            .await?;
+                    }
+                    ControlMessage::Bye { .. } => return Ok(()),
+                    other => {
+                        sender
+                            .send_error(
+                                control.request_id,
+                                "unexpected_control",
+                                &format!("unexpected control message: {other:?}"),
+                            )
+                            .await?;
+                    }
+                }
+            }
+            _ => {
+                let event = decode_tcp_event(&frame)?;
+                if runtime.input_fenced.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if matches!(event, InputEvent::ReleaseAll) {
+                    if config.sink.release_all().is_ok() {
+                        sender
+                            .send_control(
+                                0,
+                                ControlMessage::InputSafe {
+                                    lease_epoch: epoch.0,
+                                    generation: 0,
+                                },
+                            )
+                            .await?;
+                    } else {
+                        agent_log(
+                            config,
+                            "error",
+                            "release_failed",
+                            "could not release all pressed inputs",
+                        );
+                        sender
+                            .send_error(0, "release_failed", "could not release all pressed inputs")
+                            .await?;
+                    }
+                    continue;
+                }
+                let paused = {
+                    let coordinator = runtime.coordinator.lock().unwrap();
+                    coordinator.active().is_some_and(|active| active.paused)
+                };
+                if paused {
+                    continue;
+                }
+                if let Err(error) = config.sink.apply(&event) {
+                    agent_log(
+                        config,
+                        "error",
+                        "sink_failed",
+                        &format!("input sink failed: {error}"),
+                    );
+                    sender
+                        .send_error(0, "sink_failed", &format!("input sink failed: {error}"))
+                        .await?;
+                }
+            }
+        }
+    }
+}
+
+async fn send_paced(
+    socket: &UdpSocket,
+    destination: SocketAddr,
+    packets: Vec<Vec<u8>>,
+    next_send: &mut tokio::time::Instant,
+) {
+    for packet in packets {
+        let now = tokio::time::Instant::now();
+        if *next_send > now {
+            tokio::time::sleep_until(*next_send).await;
+        }
+        let _ = socket.send_to(&packet, destination).await;
+        let now = tokio::time::Instant::now();
+        let bits = packet.len() as u64 * 8;
+        let duration_ns = bits.saturating_mul(1_000_000) / VIDEO_PACE_KBPS;
+        *next_send = (*next_send).max(now) + Duration::from_nanos(duration_ns);
+    }
+}
+fn controller_matches(runtime: &AgentRuntime, host_id: HostId, epoch: LeaseEpoch) -> bool {
+    runtime
+        .coordinator
+        .lock()
+        .unwrap()
+        .is_controller(host_id, epoch)
+}
+
+fn decode_control_frame(frame: &Frame) -> Result<ControlEnvelope, TransportError> {
+    if frame.kind != T_HIVE {
+        return Err(TransportError::UnexpectedControl(
+            "expected a Hive control frame".into(),
+        ));
+    }
+    Ok(decode_control(&frame.payload)?)
+}
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+impl From<hive_session::lease::LeaseError> for TransportError {
+    fn from(error: hive_session::lease::LeaseError) -> Self {
+        TransportError::UnexpectedControl(error.to_string())
+    }
+}
+
+fn new_udp_token() -> u32 {
+    let token = Uuid::new_v4().as_u128() as u32;
+    if token == 0 {
+        1
+    } else {
+        token
+    }
+}

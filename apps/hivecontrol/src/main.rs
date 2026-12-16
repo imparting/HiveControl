@@ -1,0 +1,430 @@
+use std::sync::Arc;
+
+use anyhow::Context;
+use hive_console::backend::ConnectRequest;
+use hive_media::encoder::Output;
+use hive_media::session::CaptureThread;
+use hive_protocol::discovery::{AdvertisedDisplay, DiscoveryReply, DISCOVERY_VERSION};
+use hive_protocol::video::{DisplayMode, VideoProfile};
+use hive_service::config::{read_config_from, write_config};
+use hive_sinks::km04::{windows::WindowsKm04Backend, DisplayGeometry, Km04Sink};
+use hive_sinks::software::WindowsSoftwareSink;
+use hive_sinks::{InputSink, ManagedSink, SinkControl};
+use hive_transport::client::AgentClient;
+use hive_transport::discovery::serve_discovery;
+use hive_transport::server::{
+    serve_agent_with_udp, AgentConfig, AgentLogger, AgentVideoSource, ClipboardAccess,
+    DisplayControl,
+};
+use hive_ui::model::UiModel;
+use hive_video::EncodedVideoFrame;
+use hivecontrol::cli::{parse_args, CliCommand};
+use tokio::net::{TcpListener, UdpSocket};
+use uuid::Uuid;
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args)? {
+        CliCommand::Ui => hive_ui::run(UiModel::demo()),
+        CliCommand::MediaProbe => run_media_probe()?,
+        CliCommand::Control { address, password } => {
+            hive_console::window::run(Some(ConnectRequest {
+                label: address.clone(),
+                address,
+                password,
+            }))?;
+        }
+        CliCommand::ConnectProbe { address, password } => {
+            runtime()?.block_on(run_connect_probe(address, password))?;
+        }
+        CliCommand::SelfTest => {
+            runtime()?.block_on(hivecontrol::run_self_test())?;
+            println!("HiveControl loopback self-test passed");
+        }
+        CliCommand::Agent { listen, password } => {
+            runtime()?.block_on(run_agent(listen, password))?;
+        }
+        CliCommand::Service => hive_service::windows_service::run_service()?,
+        CliCommand::ApplyAgentConfig { request } => {
+            let path = std::path::PathBuf::from(request);
+            let config = read_config_from(&path).with_context(|| {
+                format!("read elevated Agent config request {}", path.display())
+            })?;
+            let result = write_config(&config)
+                .with_context(|| format!("apply elevated Agent config request {}", path.display()));
+            let _ = std::fs::remove_file(&path);
+            result?;
+        }
+        CliCommand::SessionWorker { config } => {
+            let path = std::path::PathBuf::from(config);
+            let config = read_config_from(&path)
+                .with_context(|| format!("read Agent worker config {}", path.display()))?;
+            if !config.enabled || config.password.len() < 4 {
+                anyhow::bail!("Agent worker configuration is disabled or has an invalid password");
+            }
+            runtime()?.block_on(run_agent(config.listen, config.password))?;
+        }
+        CliCommand::Help => print_help(),
+    }
+    Ok(())
+}
+
+async fn run_connect_probe(address: String, password: String) -> anyhow::Result<()> {
+    let mut client = AgentClient::connect(address.as_str(), &password)
+        .await
+        .with_context(|| format!("connect to {address}"))?;
+    client
+        .set_video_profile(VideoProfile::grid9())
+        .await
+        .context("request grid video profile")?;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv_video())
+        .await
+        .context("timed out waiting for the first real video frame")?
+        .context("video stream ended before the first frame")?;
+    println!(
+        "connect probe: frame_id={} key={} bytes={} capture_us={}",
+        frame.id,
+        frame.key,
+        frame.data.len(),
+        frame.capture_us
+    );
+    Ok(())
+}
+fn run_media_probe() -> anyhow::Result<()> {
+    let result = hive_media::session::probe(0, &VideoProfile::solo())?;
+    println!(
+        "media probe: {} native={}x{} encoded={}x{}@{} encoder={} software={} bytes={} key={} decoded={}",
+        result.display_name,
+        result.native_size.0,
+        result.native_size.1,
+        result.encoded_size.0,
+        result.encoded_size.1,
+        result.fps,
+        result.encoder,
+        result.software_encoding,
+        result.encoded_bytes,
+        result.keyframe,
+        result.decoded,
+    );
+    Ok(())
+}
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build Tokio runtime")
+}
+
+async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
+    let displays = hive_media::displays::all();
+    let display = hive_media::displays::choose(&displays, 0)
+        .context("no Desktop Duplication display is available")?;
+    let _ = hive_service::logging::append_event(
+        hive_service::logging::AGENT_LOG_FILE,
+        "info",
+        "agent_start",
+        &format!(
+            "listen={listen} display={} primary={}",
+            display.name, display.main
+        ),
+    );
+
+    let listener = TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("bind Agent on {listen}"))?;
+    let tcp = listener.local_addr()?;
+    let media_port = tcp
+        .port()
+        .checked_add(1)
+        .context("TCP port is too high for the media port")?;
+    let discovery_port = tcp
+        .port()
+        .checked_add(2)
+        .context("TCP port is too high for the discovery port")?;
+    let media = UdpSocket::bind((tcp.ip(), media_port))
+        .await
+        .with_context(|| format!("bind media UDP port {media_port}"))?;
+    let discovery = UdpSocket::bind((tcp.ip(), discovery_port))
+        .await
+        .with_context(|| format!("bind discovery UDP port {discovery_port}"))?;
+
+    let (video_tx, _) = tokio::sync::broadcast::channel(4);
+    let frame_sink = video_tx.clone();
+    let output: Output = Arc::new(move |encoded| {
+        let _ = frame_sink.send(EncodedVideoFrame {
+            key: encoded.key,
+            capture_us: encoded.capture_us,
+            data: encoded.data,
+        });
+    });
+    let capture = CaptureThread::spawn(display.clone(), VideoProfile::grid9(), output)
+        .context("start Windows desktop capture and encoding")?;
+    let metadata = capture.metadata();
+    let _ = hive_service::logging::append_event(
+        hive_service::logging::AGENT_LOG_FILE,
+        "info",
+        "capture_ready",
+        &format!(
+            "display={} native={}x{} encoded={}x{}@{} encoder={}",
+            metadata.display_name,
+            metadata.native_size.0,
+            metadata.native_size.1,
+            metadata.encoded_size.0,
+            metadata.encoded_size.1,
+            metadata.fps,
+            metadata.encoder
+        ),
+    );
+    println!(
+        "capture: {} {}x{} -> {}x{}@{} · {}",
+        metadata.display_name,
+        metadata.native_size.0,
+        metadata.native_size.1,
+        metadata.encoded_size.0,
+        metadata.encoded_size.1,
+        metadata.fps,
+        metadata.encoder,
+    );
+    let video_source = AgentVideoSource::with_callbacks(
+        video_tx,
+        capture.keyframe_callback(),
+        capture.profile_callback(),
+    );
+
+    let display_mode = DisplayMode {
+        display_id: display.id,
+        width: display.width().min(u16::MAX as u32) as u16,
+        height: display.height().min(u16::MAX as u32) as u16,
+        refresh_hz: 60,
+        primary: display.main,
+    };
+    let announcement = DiscoveryReply {
+        version: DISCOVERY_VERSION,
+        tcp_port: tcp.port(),
+        media_port,
+        name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "HiveControl Agent".into()),
+        displays: vec![AdvertisedDisplay {
+            id: display_mode.display_id,
+            width: display_mode.width,
+            height: display_mode.height,
+            refresh_hz: display_mode.refresh_hz,
+            primary: display_mode.primary,
+            name: display.name.clone(),
+        }],
+        agent_enabled: true,
+    };
+    let software: Arc<dyn InputSink> = Arc::new(WindowsSoftwareSink::new(display.rect));
+    let hardware = open_km04(display_mode);
+    let hardware_present = hardware.is_some();
+    let managed = Arc::new(ManagedSink::new(software, hardware));
+    let sink: Arc<dyn InputSink> = managed.clone();
+    let sink_control: Arc<dyn SinkControl> = managed.clone();
+    let _ = hive_service::logging::append_event(
+        hive_service::logging::AGENT_LOG_FILE,
+        "info",
+        "sink_ready",
+        &format!(
+            "hardware_present={} default_active={:?}",
+            hardware_present,
+            sink_control.status().active
+        ),
+    );
+    println!(
+        "input: software sink ready · KM04 {}",
+        if hardware_present {
+            "已检测并打开"
+        } else {
+            "未检测到设备"
+        }
+    );
+    let discovery_task = tokio::spawn(serve_discovery(discovery, announcement));
+    println!("Agent listening on {tcp} (UDP {media_port}, discovery {discovery_port})");
+    let result = serve_agent_with_udp(
+        listener,
+        Arc::new(media),
+        AgentConfig {
+            agent_id: stable_agent_id(),
+            password,
+            sink,
+            sink_control: Some(sink_control),
+            display_control: Some(Arc::new(WindowsDisplayControl {
+                display: display.clone(),
+            })),
+            display_rollback_ms: 10_000,
+            clipboard: Some(Arc::new(WindowsClipboardBridge)),
+            display: display_mode,
+            video_source: Some(video_source),
+            machine_role: Some(Arc::new(hive_service::role::WindowsMachineRoleLock::new())),
+            logger: Some(Arc::new(FileAgentLogger)),
+        },
+    )
+    .await;
+    discovery_task.abort();
+    drop(capture);
+    let _ = hive_service::logging::append_event(
+        hive_service::logging::AGENT_LOG_FILE,
+        if result.is_ok() { "info" } else { "error" },
+        "agent_stop",
+        &match &result {
+            Ok(()) => "server stopped".into(),
+            Err(error) => error.to_string(),
+        },
+    );
+    result?;
+    Ok(())
+}
+struct WindowsDisplayControl {
+    display: hive_media::Display,
+}
+
+impl DisplayControl for WindowsDisplayControl {
+    fn modes(&self) -> Result<(DisplayMode, Vec<DisplayMode>), String> {
+        let current = hive_media::resolution::current_mode(&self.display)
+            .map_err(|error| format!("{error:#}"))?;
+        let modes = hive_media::resolution::enumerate_modes(&self.display)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok((current, modes))
+    }
+
+    fn apply(&self, target: &DisplayMode) -> Result<(DisplayMode, DisplayMode), String> {
+        if target.display_id != self.display.id {
+            return Err("display id does not match the Agent capture display".into());
+        }
+        let previous = hive_media::resolution::current_mode(&self.display)
+            .map_err(|error| format!("{error:#}"))?;
+        let current = hive_media::resolution::apply_mode(&self.display, *target)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok((previous, current))
+    }
+
+    fn restore(&self, previous: &DisplayMode) -> Result<(), String> {
+        hive_media::resolution::apply_mode(&self.display, *previous)
+            .map(|_| ())
+            .map_err(|error| format!("{error:#}"))
+    }
+}
+
+struct FileAgentLogger;
+
+impl AgentLogger for FileAgentLogger {
+    fn log(&self, level: &str, event: &str, detail: &str) {
+        let _ = hive_service::logging::append_event(
+            hive_service::logging::AGENT_LOG_FILE,
+            level,
+            event,
+            detail,
+        );
+    }
+}
+
+struct WindowsClipboardBridge;
+
+impl ClipboardAccess for WindowsClipboardBridge {
+    fn read_text(&self) -> Result<Option<String>, String> {
+        hive_clipboard::read_text()
+            .map(|text| text.map(|text| hive_clipboard::normalize_text(&text)))
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn write_text(&self, text: &str) -> Result<(), String> {
+        let windows_text = hive_clipboard::normalize_text(text).replace('\n', "\r\n");
+        hive_clipboard::write_text(&windows_text).map_err(|error| format!("{error:#}"))
+    }
+
+    fn sequence(&self) -> u32 {
+        hive_clipboard::sequence()
+    }
+}
+fn stable_agent_id() -> Uuid {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut buffer = [0u16; 128];
+    let mut bytes = (buffer.len() * 2) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Cryptography"),
+            w!("MachineGuid"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut bytes),
+        )
+    };
+    if result.is_ok() {
+        let length = (bytes as usize / 2).min(buffer.len());
+        let value = String::from_utf16_lossy(&buffer[..length]);
+        if let Ok(id) =
+            Uuid::parse_str(value.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        {
+            return id;
+        }
+    }
+    let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "HiveControl".into());
+    let mut bytes = [0u8; 16];
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        let mut hash = if index % 2 == 0 {
+            0xcbf29ce484222325u64
+        } else {
+            0x84222325cbf29ce4u64
+        };
+        for (offset, byte) in machine.bytes().enumerate() {
+            hash ^= u64::from(byte)
+                .wrapping_add(index as u64)
+                .wrapping_add(offset as u64);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        *slot = (hash as u8) ^ ((hash >> 32) as u8);
+    }
+    Uuid::from_bytes(bytes)
+}
+fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
+    let dll = std::env::var_os("HIVECONTROL_KM04_DLL")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(|dir| dir.join("gbild64.dll")))
+                .filter(|path| path.is_file())
+        })
+        .or_else(|| {
+            let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../third_party/km04/gbild64.dll");
+            development.is_file().then_some(development)
+        })?;
+    match WindowsKm04Backend::open(dll, None) {
+        Ok(backend) => {
+            let sink = Km04Sink::new(
+                backend,
+                DisplayGeometry {
+                    width: u32::from(mode.width),
+                    height: u32::from(mode.height),
+                },
+            );
+            Some(Arc::new(sink))
+        }
+        Err(error) => {
+            let _ = hive_service::logging::append_event(
+                hive_service::logging::AGENT_LOG_FILE,
+                "warn",
+                "km04_unavailable",
+                &error.to_string(),
+            );
+            eprintln!("KM04 HardwareSink unavailable: {error}");
+            None
+        }
+    }
+}
+fn print_help() {
+    println!("Usage:");
+    println!("  hivecontrol ui");
+    println!("  hivecontrol media-probe");
+    println!("  hivecontrol control --address ADDRESS --password PASSWORD");
+    println!("  hivecontrol connect-probe --address ADDRESS --password PASSWORD");
+    println!("  hivecontrol service");
+    println!("  hivecontrol session-worker --config FILE");
+    println!("  hivecontrol apply-agent-config --request FILE");
+    println!("  hivecontrol self-test");
+    println!("  hivecontrol agent --listen ADDRESS --password PASSWORD");
+}

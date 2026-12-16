@@ -1,0 +1,114 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:47810";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfigFile {
+    pub enabled: bool,
+    pub listen: String,
+    pub password: String,
+}
+
+impl Default for AgentConfigFile {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: DEFAULT_LISTEN.into(),
+            password: String::new(),
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HIVECONTROL_AGENT_CONFIG") {
+        return PathBuf::from(path);
+    }
+    let program_data = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    program_data.join("HiveControl").join("agent.json")
+}
+
+pub fn read_config() -> AgentConfigFile {
+    read_config_from(&config_path()).unwrap_or_default()
+}
+
+pub fn validate_config(config: &AgentConfigFile) -> Result<()> {
+    if config.listen.trim().is_empty() {
+        anyhow::bail!("Agent listen address must not be empty");
+    }
+    if config.enabled && config.password.len() < 4 {
+        anyhow::bail!("Agent connection password must contain at least 4 characters");
+    }
+    Ok(())
+}
+pub fn read_config_from(path: &Path) -> Result<AgentConfigFile> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+}
+
+pub fn write_config(config: &AgentConfigFile) -> Result<()> {
+    write_config_to(&config_path(), config)
+}
+
+pub fn write_config_to(path: &Path, config: &AgentConfigFile) -> Result<()> {
+    validate_config(config)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(config).context("serialize Agent configuration")?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("agent.json");
+    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&temporary)
+            .with_context(|| format!("create {}", temporary.display()))?;
+        file.write_all(&bytes)
+            .with_context(|| format!("write {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("flush {}", temporary.display()))?;
+    }
+    if let Err(error) = replace_file(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("replace {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let source: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(Into::into)
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}

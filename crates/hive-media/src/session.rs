@@ -1,0 +1,435 @@
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use hive_protocol::video::{negotiate, DisplayMode, NegotiatedVideo, VideoProfile};
+use windows::Win32::Foundation::HWND;
+
+use crate::capture::Capture;
+use crate::decoder::Decoder;
+use crate::displays::Display;
+use crate::encoder::{EncStats, Encoded, Encoder, Output};
+use crate::renderer::Renderer;
+use crate::{ComGuard, MfGuard};
+
+pub struct CaptureSession {
+    // Drop the encoder first: it may own a worker and hardware session.
+    encoder: Encoder,
+    capture: Capture,
+    display_mode: DisplayMode,
+    profile: VideoProfile,
+    width: u32,
+    height: u32,
+    fps: u32,
+    next_id: Arc<AtomicU32>,
+    stats: Arc<EncStats>,
+    output: Output,
+    _mf: MfGuard,
+    _com: ComGuard,
+}
+
+impl CaptureSession {
+    pub fn new(display: &Display, profile: &VideoProfile, output: Output) -> Result<Self> {
+        let com = ComGuard::init();
+        let mf = MfGuard::startup().context("start Media Foundation")?;
+        let capture = Capture::new(display).context("start desktop capture")?;
+        let native = capture.native;
+        let display_mode = DisplayMode {
+            display_id: display.id,
+            width: native.0.min(u16::MAX as u32) as u16,
+            height: native.1.min(u16::MAX as u32) as u16,
+            refresh_hz: 60,
+            primary: display.main,
+        };
+        let negotiated = negotiate(profile, &display_mode)
+            .context("negotiate capture dimensions from the display mode")?;
+        let next_id = Arc::new(AtomicU32::new(0));
+        let stats = Arc::new(EncStats::default());
+        let encoder = build_encoder(
+            &capture,
+            negotiated,
+            Arc::clone(&next_id),
+            Arc::clone(&output),
+            Arc::clone(&stats),
+        )?;
+        Ok(Self {
+            encoder,
+            capture,
+            display_mode,
+            profile: *profile,
+            width: u32::from(negotiated.width),
+            height: u32::from(negotiated.height),
+            fps: u32::from(negotiated.fps),
+            next_id,
+            stats,
+            output,
+            _mf: mf,
+            _com: com,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    pub fn profile(&self) -> VideoProfile {
+        self.profile
+    }
+
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder.name
+    }
+
+    pub fn software_encoding(&self) -> bool {
+        self.encoder.software
+    }
+
+    pub fn native_size(&self) -> (u32, u32) {
+        self.capture.native
+    }
+
+    pub fn request_keyframe(&self) {
+        self.encoder.request_keyframe();
+    }
+
+    pub fn set_rate(&self, fps: u32, kbps: u32) {
+        self.encoder.set_rate(fps, kbps);
+    }
+
+    /// Rebuilds the encoder for a new Host layout profile while keeping the capture
+    /// device and output callback. The previous encoder stays active until the new
+    /// one has been created successfully.
+    pub fn set_profile(&mut self, profile: VideoProfile) -> Result<()> {
+        let negotiated = negotiate(&profile, &self.display_mode)
+            .context("negotiate replacement capture profile")?;
+        let encoder = build_encoder(
+            &self.capture,
+            negotiated,
+            Arc::clone(&self.next_id),
+            Arc::clone(&self.output),
+            Arc::clone(&self.stats),
+        )?;
+        self.encoder = encoder;
+        self.profile = profile;
+        self.width = u32::from(negotiated.width);
+        self.height = u32::from(negotiated.height);
+        self.fps = u32::from(negotiated.fps);
+        self.encoder.request_keyframe();
+        Ok(())
+    }
+
+    /// Acquires the newest desktop image and submits it to the encoder when one is ready.
+    pub fn tick(&mut self, timeout_ms: u32) -> Result<Option<u64>> {
+        let Some(capture_us) = self.capture.acquire(timeout_ms)? else {
+            return Ok(None);
+        };
+        if !self.capture.has_image() {
+            return Ok(None);
+        }
+        if !self.encoder.wait_ready(Duration::from_millis(100)) {
+            return Ok(None);
+        }
+        let software = self.capture.software;
+        if software {
+            let nv12 = self.capture.convert_cpu(self.width, self.height)?;
+            self.encoder.submit_nv12(nv12, capture_us)?;
+        } else {
+            let texture = self.capture.convert(self.width, self.height, false)?;
+            self.encoder.submit(&texture, capture_us)?;
+        }
+        Ok(Some(capture_us))
+    }
+
+    fn capture_device(&self) -> windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        self.capture.device.clone()
+    }
+}
+
+fn build_encoder(
+    capture: &Capture,
+    negotiated: NegotiatedVideo,
+    next_id: Arc<AtomicU32>,
+    output: Output,
+    stats: Arc<EncStats>,
+) -> Result<Encoder> {
+    Encoder::new(
+        &capture.device,
+        capture.vendor,
+        u32::from(negotiated.width),
+        u32::from(negotiated.height),
+        u32::from(negotiated.fps),
+        negotiated.max_kbps,
+        false,
+        false,
+        capture.software,
+        next_id,
+        output,
+        stats,
+    )
+    .context("create H.264 encoder for the capture session")
+}
+
+pub struct CaptureMetadata {
+    pub display_name: String,
+    pub native_size: (u32, u32),
+    pub encoded_size: (u32, u32),
+    pub fps: u32,
+    pub encoder: String,
+    pub software_encoding: bool,
+}
+
+enum CaptureCommand {
+    SetProfile(VideoProfile),
+}
+
+pub struct CaptureThread {
+    stop: Arc<AtomicBool>,
+    keyframe: Arc<AtomicBool>,
+    commands: Sender<CaptureCommand>,
+    metadata: CaptureMetadata,
+    last_error: Arc<Mutex<Option<String>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl CaptureThread {
+    pub fn spawn(display: Display, profile: VideoProfile, output: Output) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let keyframe = Arc::new(AtomicBool::new(true));
+        let last_error = Arc::new(Mutex::new(None));
+        let (commands, receiver) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<CaptureMetadata, String>>(1);
+        let thread_stop = Arc::clone(&stop);
+        let thread_keyframe = Arc::clone(&keyframe);
+        let thread_error = Arc::clone(&last_error);
+        let join = std::thread::Builder::new()
+            .name("hive-capture".into())
+            .spawn(move || {
+                let mut session = match CaptureSession::new(&display, &profile, output) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("{error:#}")));
+                        return;
+                    }
+                };
+                let metadata = CaptureMetadata {
+                    display_name: display.name.clone(),
+                    native_size: session.native_size(),
+                    encoded_size: (session.width(), session.height()),
+                    fps: session.fps(),
+                    encoder: session.encoder_name().to_owned(),
+                    software_encoding: session.software_encoding(),
+                };
+                if ready_tx.send(Ok(metadata)).is_err() {
+                    return;
+                }
+                while !thread_stop.load(Ordering::Relaxed) {
+                    loop {
+                        match receiver.try_recv() {
+                            Ok(CaptureCommand::SetProfile(next)) => {
+                                if let Err(error) = session.set_profile(next) {
+                                    *thread_error.lock().unwrap() = Some(format!("{error:#}"));
+                                    thread_stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                thread_stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    if thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if thread_keyframe.swap(false, Ordering::AcqRel) {
+                        session.request_keyframe();
+                    }
+                    if let Err(error) = session.tick(100) {
+                        *thread_error.lock().unwrap() = Some(format!("{error:#}"));
+                        break;
+                    }
+                }
+            })
+            .context("spawn desktop capture thread")?;
+
+        let metadata = ready_rx
+            .recv()
+            .context("capture thread stopped during startup")?
+            .map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            stop,
+            keyframe,
+            commands,
+            metadata,
+            last_error,
+            join: Some(join),
+        })
+    }
+
+    pub fn metadata(&self) -> &CaptureMetadata {
+        &self.metadata
+    }
+
+    pub fn set_profile(&self, profile: VideoProfile) {
+        let _ = self.commands.send(CaptureCommand::SetProfile(profile));
+    }
+
+    pub fn request_keyframe(&self) {
+        self.keyframe.store(true, Ordering::Release);
+    }
+
+    pub fn keyframe_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let keyframe = Arc::clone(&self.keyframe);
+        Arc::new(move || keyframe.store(true, Ordering::Release))
+    }
+
+    pub fn profile_callback(&self) -> Arc<dyn Fn(VideoProfile) + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move |profile| {
+            let _ = commands.send(CaptureCommand::SetProfile(profile));
+        })
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+}
+
+impl Drop for CaptureThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+pub struct DisplaySession {
+    decoder: Decoder,
+    renderer: Renderer,
+    width: u32,
+    height: u32,
+    fps: u32,
+    _mf: MfGuard,
+    _com: ComGuard,
+}
+
+impl DisplaySession {
+    pub fn new(
+        hwnd: HWND,
+        client_size: (u32, u32),
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<Self> {
+        let com = ComGuard::init();
+        let mf = MfGuard::startup().context("start Media Foundation")?;
+        let renderer = Renderer::new(hwnd, client_size, false).context("create D3D11 renderer")?;
+        let decoder = Decoder::new(&renderer.device, false, width, height, fps)
+            .context("create hardware H.264 decoder")?;
+        Ok(Self {
+            decoder,
+            renderer,
+            width,
+            height,
+            fps,
+            _mf: mf,
+            _com: com,
+        })
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
+    pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
+        self.renderer.resize(size)
+    }
+
+    pub fn decode_and_draw(&mut self, data: &[u8], frame_id: u32) -> Result<bool> {
+        let Some(decoded) = self.decoder.decode(data, frame_id)? else {
+            return Ok(false);
+        };
+        self.renderer.draw(&decoded, (self.width, self.height))?;
+        Ok(true)
+    }
+}
+
+/// Probes the real Windows capture/encode/decode path without creating a display window.
+pub struct MediaProbe {
+    pub display_name: String,
+    pub native_size: (u32, u32),
+    pub encoded_size: (u32, u32),
+    pub fps: u32,
+    pub encoder: String,
+    pub software_encoding: bool,
+    pub encoded_bytes: usize,
+    pub keyframe: bool,
+    pub decoded: bool,
+}
+
+pub fn probe(display_id: u32, profile: &VideoProfile) -> Result<MediaProbe> {
+    let displays = crate::displays::all();
+    let display = crate::displays::choose(&displays, display_id)
+        .context("no Desktop Duplication output is available")?;
+    let captured = Arc::new(Mutex::new(None::<Encoded>));
+    let sink = captured.clone();
+    let output: Output = Arc::new(move |encoded| {
+        *sink.lock().unwrap() = Some(encoded);
+    });
+    let mut session = CaptureSession::new(&display, profile, output)?;
+    let mut sent_at = None;
+    for _ in 0..200 {
+        if let Some(timestamp) = session.tick(100)? {
+            sent_at = Some(timestamp);
+        }
+        if captured.lock().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let encoded = captured
+        .lock()
+        .unwrap()
+        .take()
+        .context("capture produced no encoded frame within the probe timeout")?;
+    if sent_at.is_none() {
+        bail!("capture reported no submitted picture");
+    }
+    let mut decoder = Decoder::new(
+        &session.capture_device(),
+        false,
+        session.width(),
+        session.height(),
+        session.fps(),
+    )
+    .context("create decoder for encoded probe frame")?;
+    let decoded = decoder.decode(&encoded.data, encoded.id)?.is_some();
+    Ok(MediaProbe {
+        display_name: display.name,
+        native_size: session.native_size(),
+        encoded_size: (session.width(), session.height()),
+        fps: session.fps(),
+        encoder: session.encoder_name().to_owned(),
+        software_encoding: session.software_encoding(),
+        encoded_bytes: encoded.data.len(),
+        keyframe: encoded.key,
+        decoded,
+    })
+}

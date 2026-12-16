@@ -1,0 +1,9 @@
+[package]
+name = "hive-video"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hive-protocol = { path = "../hive-protocol" }
+thiserror.workspace = true

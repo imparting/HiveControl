@@ -1,0 +1,435 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use hive_protocol::input::InputEvent;
+use hive_protocol::sink::{SinkSelection, SinkStatus};
+use hive_protocol::video::{DisplayMode, NegotiatedVideo, VideoProfile};
+use hive_protocol::{AgentId, SessionId};
+use hive_session::gate::{GateAction, InputGate, InputMode};
+use hive_session::lease::{MachineRoleError, MachineRoleLock, RoleGuard};
+use hive_session::policy::{DeviceGroup, GroupId, HostPolicy, Layout, PolicyError, TargetSelector};
+use hive_video::AssembledFrame;
+use thiserror::Error;
+use tokio::net::ToSocketAddrs;
+
+use crate::client::{AgentClient, ClientError};
+
+#[derive(Debug, Error)]
+pub enum PoolError {
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+    #[error(transparent)]
+    Gate(#[from] hive_session::gate::GateError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error(transparent)]
+    MachineRole(#[from] MachineRoleError),
+    #[error("unknown connected session")]
+    UnknownSession,
+}
+
+struct SessionHandle {
+    agent_id: AgentId,
+    label: String,
+    display: DisplayMode,
+    client: AgentClient,
+    desired_profile: VideoProfile,
+    negotiated_video: NegotiatedVideo,
+}
+
+pub struct HostPool {
+    policy: HostPolicy,
+    gate: InputGate,
+    sessions: BTreeMap<SessionId, SessionHandle>,
+    machine_role: Option<Arc<dyn MachineRoleLock>>,
+    host_role_guard: Option<RoleGuard>,
+}
+
+impl HostPool {
+    pub fn new() -> Self {
+        Self {
+            policy: HostPolicy::new(),
+            gate: InputGate::new(),
+            sessions: BTreeMap::new(),
+            machine_role: None,
+            host_role_guard: None,
+        }
+    }
+
+    pub fn with_machine_role(mut self, role: Arc<dyn MachineRoleLock>) -> Self {
+        self.machine_role = Some(role);
+        self
+    }
+
+    pub fn policy(&self) -> &HostPolicy {
+        &self.policy
+    }
+
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        self.sessions.keys().copied().collect()
+    }
+
+    pub async fn connect(
+        &mut self,
+        label: String,
+        address: impl ToSocketAddrs,
+        password: &str,
+    ) -> Result<SessionId, PoolError> {
+        self.connect_inner(label, address, password, false).await
+    }
+
+    pub async fn connect_force(
+        &mut self,
+        label: String,
+        address: impl ToSocketAddrs,
+        password: &str,
+    ) -> Result<SessionId, PoolError> {
+        self.connect_inner(label, address, password, true).await
+    }
+
+    async fn connect_inner(
+        &mut self,
+        label: String,
+        address: impl ToSocketAddrs,
+        password: &str,
+        force: bool,
+    ) -> Result<SessionId, PoolError> {
+        if self.policy.ordered_sessions().len() >= self.policy.layout().capacity() {
+            return Err(PolicyError::LayoutFull {
+                capacity: self.policy.layout().capacity(),
+            }
+            .into());
+        }
+        if self.sessions.is_empty() && self.host_role_guard.is_none() {
+            if let Some(role) = &self.machine_role {
+                self.host_role_guard = Some(role.acquire_host()?);
+            }
+        }
+        let result = self
+            .connect_after_host_role(label, address, password, force)
+            .await;
+        if result.is_err() && self.sessions.is_empty() {
+            self.host_role_guard = None;
+        }
+        result
+    }
+
+    async fn connect_after_host_role(
+        &mut self,
+        label: String,
+        address: impl ToSocketAddrs,
+        password: &str,
+        force: bool,
+    ) -> Result<SessionId, PoolError> {
+        let mut client = if force {
+            AgentClient::connect_force(address, password).await?
+        } else {
+            AgentClient::connect(address, password).await?
+        };
+        let agent_id = AgentId(client.agent_id());
+        let display = client.display();
+        let session_id = SessionId::new();
+        self.policy
+            .add_session(session_id, agent_id, label.clone(), display)?;
+        let desired_profile = self.policy.video_profile_for(session_id)?;
+        let negotiated_video = match client.set_video_profile(desired_profile).await {
+            Ok(negotiated) => negotiated,
+            Err(error) => {
+                let _ = self.policy.remove_session(session_id);
+                return Err(error.into());
+            }
+        };
+        self.sessions.insert(
+            session_id,
+            SessionHandle {
+                agent_id,
+                label,
+                display,
+                client,
+                desired_profile,
+                negotiated_video,
+            },
+        );
+        if let Err(error) = self.apply_current_plan().await {
+            self.sessions.remove(&session_id);
+            let _ = self.policy.remove_session(session_id);
+            return Err(error);
+        }
+        Ok(session_id)
+    }
+
+    pub async fn disconnect(&mut self, session_id: SessionId) -> Result<(), PoolError> {
+        let Some(mut handle) = self.sessions.remove(&session_id) else {
+            return Err(PoolError::UnknownSession);
+        };
+        let _ = handle.client.release_all().await;
+        drop(handle);
+        self.policy.remove_session(session_id)?;
+        let result = self.apply_current_plan().await;
+        if self.sessions.is_empty() {
+            self.host_role_guard = None;
+        }
+        result
+    }
+
+    pub async fn set_layout(&mut self, layout: Layout) -> Result<(), PoolError> {
+        self.policy.set_layout(layout)?;
+        self.sync_video_profiles().await?;
+        self.apply_current_plan().await
+    }
+
+    pub async fn focus(&mut self, session_id: SessionId) -> Result<(), PoolError> {
+        self.policy.focus(session_id)?;
+        self.apply_current_plan().await
+    }
+
+    pub async fn zoom(&mut self, session_id: SessionId) -> Result<(), PoolError> {
+        self.policy.zoom(session_id)?;
+        self.sync_video_profiles().await
+    }
+
+    pub async fn refresh_video_profiles(&mut self) -> Result<(), PoolError> {
+        self.sync_video_profiles().await
+    }
+    pub async fn clear_zoom(&mut self) -> Result<(), PoolError> {
+        self.policy.clear_zoom();
+        self.sync_video_profiles().await
+    }
+
+    pub async fn set_mode(
+        &mut self,
+        mode: InputMode,
+        selector: TargetSelector,
+    ) -> Result<(), PoolError> {
+        self.policy.set_mode(mode, selector)?;
+        self.apply_current_plan().await
+    }
+
+    pub fn create_group(&mut self, name: &str) -> Result<GroupId, PolicyError> {
+        self.policy.create_group(name)
+    }
+    pub fn groups(&self) -> Vec<DeviceGroup> {
+        self.policy.groups()
+    }
+
+    pub async fn set_group_members(
+        &mut self,
+        group_id: GroupId,
+        members: BTreeSet<AgentId>,
+    ) -> Result<(), PoolError> {
+        self.policy.set_group_members(group_id, members)?;
+        self.apply_current_plan().await
+    }
+
+    pub async fn delete_group(&mut self, group_id: GroupId) -> Result<(), PoolError> {
+        self.policy.delete_group(group_id)?;
+        self.apply_current_plan().await
+    }
+
+    pub async fn update_display(
+        &mut self,
+        session_id: SessionId,
+        display: DisplayMode,
+    ) -> Result<(), PoolError> {
+        self.policy.update_display(session_id, display)?;
+        if let Some(handle) = self.sessions.get_mut(&session_id) {
+            handle.display = display;
+        }
+        self.apply_current_plan().await
+    }
+
+    pub fn video_profile_for(&self, session_id: SessionId) -> Result<VideoProfile, PolicyError> {
+        self.policy.video_profile_for(session_id)
+    }
+
+    pub fn negotiated_video(&self, session_id: SessionId) -> Option<NegotiatedVideo> {
+        self.sessions
+            .get(&session_id)
+            .map(|handle| handle.negotiated_video)
+    }
+
+    pub fn agent_id(&self, session_id: SessionId) -> Option<AgentId> {
+        self.sessions.get(&session_id).map(|handle| handle.agent_id)
+    }
+
+    pub fn label(&self, session_id: SessionId) -> Option<&str> {
+        self.sessions
+            .get(&session_id)
+            .map(|handle| handle.label.as_str())
+    }
+
+    pub async fn dispatch_input(&mut self, event: &InputEvent) -> Result<(), PoolError> {
+        let actions = self.gate.input(event.clone());
+        for action in actions {
+            match action {
+                GateAction::Send { session, event } => {
+                    let Some(handle) = self.sessions.get_mut(&session) else {
+                        self.fail_safe_pause().await;
+                        return Err(PoolError::UnknownSession);
+                    };
+                    if let Err(error) = handle.client.send_input(&event).await {
+                        self.fail_safe_pause().await;
+                        return Err(error.into());
+                    }
+                }
+                GateAction::Release { .. } | GateAction::Drop { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn drain_video(&mut self) -> Vec<(SessionId, AssembledFrame)> {
+        let mut frames = Vec::new();
+        for (session_id, handle) in &mut self.sessions {
+            while let Some(frame) = handle.client.try_recv_video() {
+                frames.push((*session_id, frame));
+            }
+        }
+        frames
+    }
+    pub async fn get_clipboard(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<(u32, Option<String>), PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.get_clipboard().await?)
+    }
+
+    pub async fn set_clipboard(
+        &mut self,
+        session_id: SessionId,
+        text: String,
+    ) -> Result<u32, PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.set_clipboard(text).await?)
+    }
+    pub async fn display_modes(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<(DisplayMode, Vec<DisplayMode>), PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.display_modes().await?)
+    }
+
+    pub async fn set_display_mode(
+        &mut self,
+        session_id: SessionId,
+        mode: DisplayMode,
+    ) -> Result<(DisplayMode, DisplayMode, u32), PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        let result = handle.client.set_display_mode(mode).await?;
+        self.update_display(session_id, result.1).await?;
+        Ok(result)
+    }
+
+    pub async fn confirm_display_mode(&mut self, session_id: SessionId) -> Result<(), PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.confirm_display_mode().await?)
+    }
+
+    pub async fn rollback_display_mode(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<DisplayMode, PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        let current = handle.client.rollback_display_mode().await?;
+        self.update_display(session_id, current).await?;
+        Ok(current)
+    }
+    pub async fn set_sink(
+        &mut self,
+        session_id: SessionId,
+        selection: SinkSelection,
+    ) -> Result<SinkStatus, PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.set_sink(selection).await?)
+    }
+    pub async fn sink_status(&mut self, session_id: SessionId) -> Result<SinkStatus, PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.sink_status().await?)
+    }
+    pub async fn sync(&mut self) -> Result<(), PoolError> {
+        for handle in self.sessions.values_mut() {
+            handle.client.sync().await?;
+        }
+        Ok(())
+    }
+    pub async fn release_all(&mut self) -> Result<(), PoolError> {
+        let _ = self.gate.input(InputEvent::ReleaseAll);
+        for handle in self.sessions.values_mut() {
+            handle.client.release_all().await?;
+        }
+        Ok(())
+    }
+
+    pub fn input_gate(&self) -> &InputGate {
+        &self.gate
+    }
+
+    async fn sync_video_profiles(&mut self) -> Result<(), PoolError> {
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for session_id in ids {
+            let desired = self.policy.video_profile_for(session_id)?;
+            let handle = self.sessions.get_mut(&session_id).unwrap();
+            if handle.desired_profile != desired {
+                let negotiated = handle.client.set_video_profile(desired).await?;
+                handle.desired_profile = desired;
+                handle.negotiated_video = negotiated;
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_current_plan(&mut self) -> Result<(), PoolError> {
+        let plan = self.policy.current_input_plan()?;
+        let available: BTreeSet<SessionId> = self.sessions.keys().copied().collect();
+        let actions = self.gate.set_plan(plan, &available)?;
+        for action in actions {
+            if let GateAction::Release { session, .. } = action {
+                let Some(handle) = self.sessions.get_mut(&session) else {
+                    return Err(PoolError::UnknownSession);
+                };
+                handle.client.release_all().await?;
+                self.gate.input_safe(session);
+            }
+        }
+        Ok(())
+    }
+
+    async fn fail_safe_pause(&mut self) {
+        let _ = self
+            .policy
+            .set_mode(InputMode::Paused, TargetSelector::AllConnected);
+        let _ = self.apply_current_plan().await;
+    }
+}
+
+impl Default for HostPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}

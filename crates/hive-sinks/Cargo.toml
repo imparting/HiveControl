@@ -1,0 +1,13 @@
+[package]
+name = "hive-sinks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hive-protocol = { path = "../hive-protocol" }
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+libloading.workspace = true
+windows.workspace = true

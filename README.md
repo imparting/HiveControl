@@ -1,0 +1,130 @@
+# HiveControl
+
+HiveControl is a trusted-LAN, multi-machine remote-control system for Windows
+10 22H2 and Windows 11 x64. One installer and one executable provide both the
+Host UI/console and the Agent service; the Agent listens only after being
+explicitly enabled.
+
+The management UI uses `gpui-kit 0.12`, the same UI framework used by uulan.
+Low-latency video tiles use native Win32 child windows with D3D11 rendering.
+
+## Implemented
+
+- Versioned HiveControl control protocol and uulan v2 input payloads for
+  keyboard, mouse buttons, scroll, absolute/relative mouse motion and
+  release-all, carried over TCP or the token-authenticated UDP channel.
+- Machine-wide Host/Agent role coordination across user sessions and the
+  SYSTEM service using Windows named mutexes. A controlled machine cannot act
+  as a Host; a machine hosting sessions cannot be controlled by another Host.
+- One-controller leases, reconnect reserve, pause authorization, forced
+  takeover that requires the previous controller to confirm release of all
+  input, and fail-safe release on disconnect, pause, sink switch or kick.
+- Multi-session Host policy for 1/4/9 layouts, focus, zoom, static groups,
+  focused/targeted/global broadcast, per-device/group targeting, resolution
+  consistency and fail-safe pause.
+- A Host pool that creates up to nine loopback or LAN sessions, applies video
+  profiles, routes input through a safety gate, waits for release
+  acknowledgements and provides deterministic synchronisation barriers.
+- Video packetisation matching uulan's 8-byte UDP header, fragmentation,
+  ordered reassembly, keyframe start, NACK generation, retransmit history and a
+  continuous Host-side UDP receiver.
+- LAN discovery request/reply with TCP/media ports, primary display metadata and
+  Agent-enabled state.
+- Windows Desktop Duplication capture, D3D11 GPU conversion, Media Foundation
+  H.264 encode/decode and D3D11 video rendering. NVENC and Quick Sync currently
+  have explicit disabled placeholders; Media Foundation is the active backend.
+- Software injection, KM04 dynamic loading/translation, recording and simulated
+  sinks, optional no-replay fallback and hardware error accounting. When a KM04
+  is detected, the Agent defaults to the hardware sink without implicit
+  software fallback; the Host can override the selection.
+- An Agent service supervisor that watches `agent.json`, launches/restarts the
+  session worker in the active console session, and transports clipping,
+  display-mode rollback and Sink status messages.
+- A GPUI launcher with live LAN discovery, address/password entry, device
+  selection and Agent enable/password controls. The Agent control attempts
+  direct write first and requests elevation through UAC when the protected
+  configuration requires administrator access.
+- A native Win32 control console with 1/4/9 tiles, zoom, policy menu, D3D11
+  video rendering, global hotkeys, force-takeover confirmation, display
+  alignment/rollback, grouped targets, clipboard sync and Sink status polling.
+- UTF-8 clipboard text bridging, display resolution alignment with automatic
+  rollback, atomic Agent configuration replacement, role-aware logging and a
+  Windows NSIS installer.
+
+## Security and data locations
+
+HiveControl is designed for a trusted LAN. It authenticates controllers with a
+shared password; it does not provide end-to-end encryption or confidentiality
+against a network attacker.
+
+- Agent configuration: `%ProgramData%\HiveControl\agent.json`
+- Agent/service logs: `%ProgramData%\HiveControl\logs\agent.log` and
+  `service.log` (rolling, 4 MiB per file, 5 backups)
+- Host groups: `%APPDATA%\HiveControl\groups.json`
+- Host hotkey configuration: `%APPDATA%\HiveControl\hotkeys.json`
+
+The installer protects the Agent directory so standard users have read-only
+access while SYSTEM and Administrators can modify it. The UI requests
+elevation before changing the Agent configuration.
+
+## Release gates not yet physically validated on this workstation
+
+- No physical KM04 device is attached. Opening the real device, absolute
+  coordinates, modifier combinations, side buttons, error returns and
+  release-all behavior remain physical-hardware release gates.
+- The current workstation account is not an administrator. Service
+  registration, Session 1 worker launch, upgrade/uninstall, firewall behavior
+  and UAC configuration write must still be verified in an administrator
+  Windows VM.
+- Real nine-machine video, mixed Wi-Fi 6/Ethernet operation, long-run
+  stability and the `<30 ms` / `p95 <= 50 ms` latency target require a
+  multi-machine lab run.
+
+## Build and run
+
+Requirements: Windows x64, Rust stable (workspace MSRV 1.85), and the Windows
+SDK for full media tooling. Execute from the repository root:
+
+```powershell
+cargo test --workspace --no-fail-fast
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -q -p hivecontrol -- self-test
+cargo run -q -p hivecontrol -- media-probe
+cargo run -q -p hivecontrol -- ui
+cargo run -q -p hivecontrol -- agent --listen 127.0.0.1:47810 --password secret
+cargo run -q -p hivecontrol -- connect-probe --address 127.0.0.1:47810 --password secret
+```
+
+`self-test` exercises the Host/Agent loopback path, ordered input, release
+confirmation and fragmented UDP video transport. `connect-probe` connects to a
+real Agent and prints the first decoded-sized video frame metadata. The release
+installer is built with:
+
+```powershell
+cargo build --release -p hivecontrol
+.\tools\package-windows.ps1 -SkipBuild
+```
+
+`tools\package-windows.ps1` invokes `makensis.exe`; pass its path with
+`MAKENSIS_PATH` when it is not on `PATH`.
+
+## Workspace
+
+- `hive-protocol`: frames, input payloads, control/discovery/sink messages and
+  video negotiation.
+- `hive-session`: leases, role safety, input safety gate and Host policy.
+- `hive-video`: video fragmentation, reassembly, NACK and sender history.
+- `hive-sinks`: software injection, KM04 FFI/translation, router and simulator.
+- `hive-media`: Desktop Duplication, D3D11, Media Foundation and display modes.
+- `hive-input`: Windows low-level capture, normalized input and hotkeys.
+- `hive-clipboard`: Windows Unicode clipboard bridge.
+- `hive-service`: config persistence, machine role locks, rolling logs and the
+  Windows service supervisor.
+- `hive-console`: native Win32 multi-session control console and backend.
+- `hive-ui`: GPUI launcher and management surface.
+- `hive-transport`: Agent server, Host client/pool and LAN discovery.
+- `hivecontrol`: runnable application, probes, service worker and self-test.
+
+The reference material under `docs/` is intentionally ignored by Git. Required
+uulan attribution and the pinned KM04 runtime notice are in
+`THIRD_PARTY_NOTICES.md`.

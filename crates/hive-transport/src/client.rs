@@ -1,0 +1,751 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hive_protocol::control::{
+    decode_control, encode_control, ControlEnvelope, ControlMessage, ControlReject,
+};
+use hive_protocol::frame::Frame;
+use hive_protocol::input::{encode_tcp_event, encode_udp_event, InputEvent};
+use hive_protocol::sink::{SinkSelection, SinkStatus};
+use hive_protocol::udp::{decode_datagram, encode_datagram, Datagram, U_HELLO, U_SYNC, U_SYNC_ACK};
+use hive_protocol::video::{DisplayMode, NegotiatedVideo, VideoProfile};
+use hive_protocol::{HostId, LeaseEpoch, ProtocolError, PROTOCOL_VERSION, T_BYE, T_HIVE};
+use hive_video::{encode_nack_datagram, AssembledFrame, ReassemblyEvent, VideoReceiver};
+use thiserror::Error;
+use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
+
+use crate::{read_frame, write_frame, TransportError};
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    #[error("agent rejected the connection: {0:?}")]
+    Rejected(ControlReject),
+    #[error("agent error {code}: {message}")]
+    Server { code: String, message: String },
+    #[error("invalid response from agent: {0}")]
+    InvalidResponse(String),
+    #[error("another host took over control")]
+    Kicked,
+    #[error("the UDP video stream ended")]
+    VideoClosed,
+}
+
+#[derive(Debug)]
+pub struct AgentClient {
+    stream: TcpStream,
+    host_id: HostId,
+    agent_id: Uuid,
+    display: DisplayMode,
+    lease_epoch: LeaseEpoch,
+    next_request_id: u32,
+    udp: Arc<UdpSocket>,
+    udp_token: u32,
+    udp_sequence: u32,
+    sync_waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
+    video_rx: mpsc::UnboundedReceiver<AssembledFrame>,
+    udp_task: JoinHandle<()>,
+}
+
+impl AgentClient {
+    pub async fn connect(address: impl ToSocketAddrs, password: &str) -> Result<Self, ClientError> {
+        Self::connect_inner(address, password, false).await
+    }
+
+    pub async fn connect_force(
+        address: impl ToSocketAddrs,
+        password: &str,
+    ) -> Result<Self, ClientError> {
+        Self::connect_inner(address, password, true).await
+    }
+
+    async fn connect_inner(
+        address: impl ToSocketAddrs,
+        password: &str,
+        force: bool,
+    ) -> Result<Self, ClientError> {
+        let mut stream = TcpStream::connect(address).await?;
+        let peer = stream.peer_addr()?;
+        let host_id = HostId::new();
+        let hello_id = 1;
+        send_control(
+            &mut stream,
+            hello_id,
+            ControlMessage::Hello {
+                protocol: PROTOCOL_VERSION,
+                host_id: host_id.0,
+                host_name: "HiveControl Host".into(),
+                password: password.into(),
+                force,
+            },
+        )
+        .await?;
+
+        let ack = receive_control(&mut stream).await?;
+        if ack.request_id != hello_id {
+            return Err(ClientError::InvalidResponse(
+                "hello acknowledgement has the wrong request id".into(),
+            ));
+        }
+        let (agent_id, display, epoch, udp_port, udp_token) = match ack.message {
+            ControlMessage::HelloAck {
+                protocol,
+                accepted,
+                reject: _,
+                agent_id,
+                lease_epoch,
+                udp_port,
+                udp_token,
+                display,
+                ..
+            } if protocol == PROTOCOL_VERSION && accepted => {
+                let epoch = LeaseEpoch(lease_epoch.ok_or_else(|| {
+                    ClientError::InvalidResponse("accepted hello omitted lease epoch".into())
+                })?);
+                let port = udp_port.ok_or_else(|| {
+                    ClientError::InvalidResponse("accepted hello omitted UDP port".into())
+                })?;
+                let agent_id = agent_id.ok_or_else(|| {
+                    ClientError::InvalidResponse("accepted hello omitted agent id".into())
+                })?;
+                let display = display.ok_or_else(|| {
+                    ClientError::InvalidResponse("accepted hello omitted display mode".into())
+                })?;
+                let token = udp_token.ok_or_else(|| {
+                    ClientError::InvalidResponse("accepted hello omitted UDP token".into())
+                })?;
+                (agent_id, display, epoch, port, token)
+            }
+            ControlMessage::HelloAck { reject, .. } => {
+                return Err(ClientError::Rejected(
+                    reject.unwrap_or(ControlReject::ProtocolMismatch),
+                ));
+            }
+            _ => {
+                return Err(ClientError::InvalidResponse(
+                    "expected hello acknowledgement".into(),
+                ));
+            }
+        };
+
+        let confirm_id = 2;
+        send_control(
+            &mut stream,
+            confirm_id,
+            ControlMessage::ClaimConfirm {
+                lease_epoch: epoch.0,
+            },
+        )
+        .await?;
+        let granted = receive_control(&mut stream).await?;
+        match granted.message {
+            ControlMessage::LeaseGranted { lease_epoch } if lease_epoch == epoch.0 => {}
+            ControlMessage::Error { code, message } => {
+                return Err(ClientError::Server { code, message });
+            }
+            _ => {
+                return Err(ClientError::InvalidResponse(
+                    "expected lease_granted".into(),
+                ));
+            }
+        }
+
+        let bind_addr = match peer {
+            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+            SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+        };
+        let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
+        udp.connect(SocketAddr::new(peer.ip(), udp_port)).await?;
+        let (video_tx, video_rx) = mpsc::unbounded_channel();
+        let sync_waiters = Arc::new(Mutex::new(HashMap::new()));
+        let last_frame_id = Arc::new(AtomicU32::new(0));
+        let udp_task = tokio::spawn(run_udp_receiver(
+            udp.clone(),
+            udp_token,
+            video_tx,
+            sync_waiters.clone(),
+            last_frame_id,
+        ));
+
+        Ok(Self {
+            stream,
+            host_id,
+            agent_id,
+            display,
+            lease_epoch: epoch,
+            next_request_id: 3,
+            udp,
+            udp_token,
+            udp_sequence: 1,
+            sync_waiters,
+            video_rx,
+            udp_task,
+        })
+    }
+
+    pub fn display(&self) -> DisplayMode {
+        self.display
+    }
+    pub fn agent_id(&self) -> Uuid {
+        self.agent_id
+    }
+    pub fn host_id(&self) -> HostId {
+        self.host_id
+    }
+
+    pub fn lease_epoch(&self) -> LeaseEpoch {
+        self.lease_epoch
+    }
+
+    pub async fn send_input(&mut self, event: &InputEvent) -> Result<(), ClientError> {
+        match event {
+            InputEvent::MouseAbsolute { .. } | InputEvent::MouseRelative { .. } => {
+                let sequence = self.next_udp_sequence();
+                let (kind, payload) = encode_udp_event(event, sequence)?;
+                let datagram = encode_datagram(&Datagram {
+                    flags: 0,
+                    token: self.udp_token,
+                    kind,
+                    payload,
+                })?;
+                self.udp.send(&datagram).await?;
+            }
+            _ => {
+                let frame = encode_tcp_event(event)?;
+                write_frame(&mut self.stream, &frame).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn sync_udp(&mut self) -> Result<(), ClientError> {
+        let sequence = self.next_udp_sequence();
+        let (reply, received) = oneshot::channel();
+        self.sync_waiters.lock().unwrap().insert(sequence, reply);
+        let datagram = encode_datagram(&Datagram {
+            flags: 0,
+            token: self.udp_token,
+            kind: U_SYNC,
+            payload: sequence.to_le_bytes().to_vec(),
+        })?;
+        self.udp.send(&datagram).await?;
+        tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .map_err(|_| ClientError::InvalidResponse("UDP sync timed out".into()))?
+            .map_err(|_| ClientError::InvalidResponse("UDP receiver stopped".into()))?;
+        Ok(())
+    }
+
+    pub fn try_recv_video(&mut self) -> Option<AssembledFrame> {
+        self.video_rx.try_recv().ok()
+    }
+    pub async fn recv_video(&mut self) -> Result<AssembledFrame, ClientError> {
+        self.video_rx.recv().await.ok_or(ClientError::VideoClosed)
+    }
+
+    pub async fn set_paused(&mut self, paused: bool) -> Result<(), ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::SetPaused {
+                lease_epoch: self.lease_epoch.0,
+                paused,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::Paused {
+                    lease_epoch,
+                    paused: actual,
+                } if lease_epoch == self.lease_epoch.0 && actual == paused => {
+                    return Ok(());
+                }
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                ControlMessage::InputSafe { .. } => continue,
+                _ => {
+                    return Err(ClientError::InvalidResponse(
+                        "expected pause acknowledgement".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub async fn set_video_profile(
+        &mut self,
+        profile: VideoProfile,
+    ) -> Result<NegotiatedVideo, ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::SetVideoProfile {
+                lease_epoch: self.lease_epoch.0,
+                profile,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::VideoProfileApplied {
+                    lease_epoch,
+                    negotiated,
+                    ..
+                } if lease_epoch == self.lease_epoch.0 => return Ok(negotiated),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn set_sink(&mut self, selection: SinkSelection) -> Result<SinkStatus, ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::SetSink {
+                lease_epoch: self.lease_epoch.0,
+                selection,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::SinkStatus {
+                    lease_epoch,
+                    status,
+                } if lease_epoch == self.lease_epoch.0 => return Ok(status),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+    pub async fn sink_status(&mut self) -> Result<SinkStatus, ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::GetSinkStatus {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::SinkStatus {
+                    lease_epoch,
+                    status,
+                } if lease_epoch == self.lease_epoch.0 => return Ok(status),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+    pub async fn display_modes(&mut self) -> Result<(DisplayMode, Vec<DisplayMode>), ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::RequestDisplayModes {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::DisplayModes {
+                    lease_epoch,
+                    current,
+                    modes,
+                } if lease_epoch == self.lease_epoch.0 => return Ok((current, modes)),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn set_display_mode(
+        &mut self,
+        mode: DisplayMode,
+    ) -> Result<(DisplayMode, DisplayMode, u32), ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::SetDisplayMode {
+                lease_epoch: self.lease_epoch.0,
+                mode,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::DisplayModeApplied {
+                    lease_epoch,
+                    previous,
+                    current,
+                    rollback_ms,
+                } if lease_epoch == self.lease_epoch.0 => {
+                    return Ok((previous, current, rollback_ms));
+                }
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn confirm_display_mode(&mut self) -> Result<(), ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::ConfirmDisplayMode {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::DisplayModeConfirmed { lease_epoch }
+                    if lease_epoch == self.lease_epoch.0 =>
+                {
+                    return Ok(());
+                }
+                ControlMessage::DisplayModeRolledBack { .. } => {
+                    return Err(ClientError::Server {
+                        code: "display_rolled_back".into(),
+                        message: "the display change rolled back before it was confirmed".into(),
+                    });
+                }
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn rollback_display_mode(&mut self) -> Result<DisplayMode, ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::RollbackDisplayMode {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::DisplayModeRolledBack {
+                    lease_epoch,
+                    current,
+                } if lease_epoch == self.lease_epoch.0 => return Ok(current),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+    pub async fn get_clipboard(&mut self) -> Result<(u32, Option<String>), ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::GetClipboard {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::ClipboardText {
+                    lease_epoch,
+                    sequence,
+                    text,
+                } if lease_epoch == self.lease_epoch.0 => return Ok((sequence, text)),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn set_clipboard(&mut self, text: String) -> Result<u32, ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::SetClipboard {
+                lease_epoch: self.lease_epoch.0,
+                text,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::ClipboardApplied {
+                    lease_epoch,
+                    sequence,
+                } if lease_epoch == self.lease_epoch.0 => return Ok(sequence),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+    pub async fn sync(&mut self) -> Result<(), ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::SyncBarrier {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::SyncAck { lease_epoch } if lease_epoch == self.lease_epoch.0 => {
+                    return Ok(());
+                }
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn release_all(&mut self) -> Result<(), ClientError> {
+        write_frame(
+            &mut self.stream,
+            &Frame {
+                kind: hive_protocol::input::T_RELEASE_ALL,
+                payload: Vec::new(),
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::InputSafe { lease_epoch, .. }
+                    if lease_epoch == self.lease_epoch.0 =>
+                {
+                    return Ok(());
+                }
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    fn next_id(&mut self) -> u32 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn next_udp_sequence(&mut self) -> u32 {
+        let sequence = self.udp_sequence;
+        self.udp_sequence = self.udp_sequence.wrapping_add(1).max(1);
+        sequence
+    }
+}
+
+impl Drop for AgentClient {
+    fn drop(&mut self) {
+        self.udp_task.abort();
+    }
+}
+
+async fn run_udp_receiver(
+    socket: Arc<UdpSocket>,
+    token: u32,
+    frames: mpsc::UnboundedSender<AssembledFrame>,
+    waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
+    last_frame_id: Arc<AtomicU32>,
+) {
+    let mut video = VideoReceiver::new(token);
+    let mut buffer = [0u8; 2048];
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let _ = send_udp_hello(&socket, token, 0).await;
+    let mut last_hello = Instant::now();
+
+    loop {
+        tokio::select! {
+            received = socket.recv(&mut buffer) => {
+                let Ok(length) = received else { continue };
+                let Ok(packet) = decode_datagram(&buffer[..length]) else { continue };
+                if packet.token != token {
+                    continue;
+                }
+                if packet.kind == U_SYNC_ACK {
+                    if let Ok(bytes) = <[u8; 4]>::try_from(packet.payload.as_slice()) {
+                        let sequence = u32::from_le_bytes(bytes);
+                        if let Some(waiter) = waiters.lock().unwrap().remove(&sequence) {
+                            let _ = waiter.send(());
+                        }
+                    }
+                    continue;
+                }
+                if let Ok(events) = video.receive(&packet, udp_now_ms()) {
+                    dispatch_video_events(
+                        events,
+                        token,
+                        &socket,
+                        &frames,
+                        &last_frame_id,
+                    )
+                    .await;
+                }
+            }
+            _ = tick.tick() => {
+                if let Ok(events) = video.poll(udp_now_ms()) {
+                    dispatch_video_events(
+                        events,
+                        token,
+                        &socket,
+                        &frames,
+                        &last_frame_id,
+                    )
+                    .await;
+                }
+                if last_hello.elapsed() >= Duration::from_millis(500) {
+                    last_hello = Instant::now();
+                    let last = last_frame_id.load(Ordering::Relaxed);
+                    let _ = send_udp_hello(&socket, token, last).await;
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_video_events(
+    events: Vec<ReassemblyEvent>,
+    token: u32,
+    socket: &UdpSocket,
+    frames: &mpsc::UnboundedSender<AssembledFrame>,
+    last_frame_id: &AtomicU32,
+) {
+    for event in events {
+        match event {
+            ReassemblyEvent::Frame(frame) => {
+                last_frame_id.store(frame.id, Ordering::Relaxed);
+                let _ = frames.send(frame);
+            }
+            ReassemblyEvent::Nack(nack) => {
+                if let Ok(packet) = encode_nack_datagram(token, &nack) {
+                    let _ = socket.send(&packet).await;
+                }
+            }
+        }
+    }
+}
+
+async fn send_udp_hello(
+    socket: &UdpSocket,
+    token: u32,
+    last_frame_id: u32,
+) -> Result<(), ClientError> {
+    let datagram = encode_datagram(&Datagram {
+        flags: 0,
+        token,
+        kind: U_HELLO,
+        payload: last_frame_id.to_le_bytes().to_vec(),
+    })?;
+    socket.send(&datagram).await?;
+    Ok(())
+}
+
+fn udp_now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+async fn send_control(
+    stream: &mut TcpStream,
+    request_id: u32,
+    message: ControlMessage,
+) -> Result<(), ClientError> {
+    let payload = encode_control(&ControlEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id,
+        message,
+    })?;
+    write_frame(
+        stream,
+        &Frame {
+            kind: T_HIVE,
+            payload,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn receive_control(stream: &mut TcpStream) -> Result<ControlEnvelope, ClientError> {
+    let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(stream))
+        .await
+        .map_err(|_| ClientError::InvalidResponse("control response timed out".into()))??;
+    if frame.kind == T_BYE {
+        return Err(ClientError::Kicked);
+    }
+    if frame.kind != T_HIVE {
+        return Err(ClientError::InvalidResponse(
+            "expected a Hive control frame".into(),
+        ));
+    }
+    Ok(decode_control(&frame.payload)?)
+}
+
+impl From<std::io::Error> for ClientError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Transport(TransportError::Io(error))
+    }
+}
+
+impl From<ProtocolError> for ClientError {
+    fn from(error: ProtocolError) -> Self {
+        Self::Transport(TransportError::Protocol(error))
+    }
+}
