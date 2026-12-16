@@ -444,6 +444,12 @@ impl MainView {
                     .map(|display| format!("{} {}×{}", display.name, display.width, display.height))
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let sink_status = device
+                    .sink_status
+                    .as_ref()
+                    .map(format_sink_status)
+                    .unwrap_or_else(|| "等待 Agent 上报".into());
+
                 h_flex()
                     .id(("discovered", index))
                     .w_full()
@@ -461,12 +467,12 @@ impl MainView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(device.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{} · {}", device.address, displays)),
-                            ),
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                format!(
+                                    "{} · {} · Sink: {}",
+                                    device.address, displays, sink_status
+                                ),
+                            )),
                     )
                     .child(
                         Button::new(("use-discovered", index))

@@ -28,7 +28,7 @@ pub mod session;
 pub mod worker;
 
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use displays::Display;
 pub use win::{ComGuard, MfGuard};
@@ -47,6 +47,21 @@ pub(crate) fn now_us() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
+/// Converts a media-clock capture timestamp into Unix epoch microseconds so the
+/// Host can measure capture-to-display latency across machines with synced clocks.
+pub(crate) fn wall_time_us(media_us: u64) -> u64 {
+    static ORIGIN_US: OnceLock<u64> = OnceLock::new();
+    let origin = *ORIGIN_US.get_or_init(|| {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        wall.saturating_sub(now_us())
+    });
+    origin.saturating_add(media_us)
+}
+
 pub(crate) fn log(message: impl AsRef<str>) {
     eprintln!("hive-media: {}", message.as_ref());
 }
@@ -57,4 +72,17 @@ pub(crate) fn log_crumb(message: &str) {
 
 pub(crate) fn system_mode() -> bool {
     false
+}
+
+#[cfg(test)]
+mod wall_clock_tests {
+    use super::wall_time_us;
+
+    #[test]
+    fn media_timestamps_map_to_unix_epoch_microseconds() {
+        let start = wall_time_us(0);
+        let later = wall_time_us(1_000_000);
+        assert!(start > 1_600_000_000_000_000);
+        assert_eq!(later.saturating_sub(start), 1_000_000);
+    }
 }

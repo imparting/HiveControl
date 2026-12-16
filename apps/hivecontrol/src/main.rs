@@ -159,7 +159,7 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
     let output: Output = Arc::new(move |encoded| {
         let _ = frame_sink.send(EncodedVideoFrame {
             key: encoded.key,
-            capture_us: unix_time_us(),
+            capture_us: encoded.capture_us,
             data: encoded.data,
         });
     });
@@ -428,13 +428,6 @@ fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
             None
         }
     }
-}
-fn unix_time_us() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros()
-        .min(u64::MAX as u128) as u64
 }
 fn print_help() {
     println!("Usage:");

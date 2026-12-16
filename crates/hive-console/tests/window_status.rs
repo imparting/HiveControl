@@ -1,11 +1,12 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hive_console::backend::ConnectRequest;
 use hive_console::window;
 use hive_protocol::video::DisplayMode;
 use hive_sinks::{RecordingSink, SinkKind};
-use hive_transport::server::{serve_agent, AgentConfig};
+use hive_transport::server::{serve_agent, AgentConfig, AgentVideoSource};
+use hive_video::EncodedVideoFrame;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 use windows::core::{w, PCWSTR};
@@ -72,6 +73,13 @@ fn wait_for_child(parent: HWND, class: PCWSTR, timeout: Duration) -> Option<HWND
     }
 }
 
+fn unix_time_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(u64::MAX as u128) as u64
+}
 fn window_text(hwnd: HWND) -> String {
     unsafe {
         let length = GetWindowTextLengthW(hwnd);
@@ -93,6 +101,7 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         .unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let address = listener.local_addr().unwrap();
+    let (video_tx, _) = tokio::sync::broadcast::channel(8);
     let config = AgentConfig {
         agent_id: Uuid::from_u128(0x1234),
         password: "secret".into(),
@@ -108,7 +117,7 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
             refresh_hz: 60,
             primary: true,
         },
-        video_source: None,
+        video_source: Some(AgentVideoSource::new(video_tx.clone())),
         machine_role: None,
         logger: None,
     };
@@ -145,6 +154,27 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         assert!(
             Instant::now() < deadline,
             "tile status badge did not receive live Sink status: {text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    for index in 0..24u8 {
+        let _ = video_tx.send(EncodedVideoFrame {
+            key: true,
+            capture_us: unix_time_us(),
+            data: vec![index; 2048],
+        });
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let metric_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let text = window_text(badge);
+        if text.contains("FPS") && text.contains("kbps") && text.contains(" ms") {
+            break;
+        }
+        assert!(
+            Instant::now() < metric_deadline,
+            "tile status badge did not receive stream metrics: {text:?}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }

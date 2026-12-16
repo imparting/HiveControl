@@ -32,7 +32,11 @@ pub struct CaptureSession {
 }
 
 impl CaptureSession {
-    pub fn new(display: &Display, profile: &VideoProfile, output: Output) -> Result<Self> {
+    pub fn new(display: &Display, profile: &VideoProfile, sink: Output) -> Result<Self> {
+        let output: Output = Arc::new(move |mut encoded: Encoded| {
+            encoded.capture_us = crate::wall_time_us(encoded.capture_us);
+            sink(encoded);
+        });
         let com = ComGuard::init();
         let mf = MfGuard::startup().context("start Media Foundation")?;
         let capture = Capture::new(display).context("start desktop capture")?;
