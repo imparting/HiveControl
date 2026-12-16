@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use hive_input::{CaptureMode, CaptureRect, HostHotkey, HostInputCapture, HostInputEvent};
@@ -10,9 +11,12 @@ use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
 use hive_transport::client::normalize_agent_address;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetStockObject, GetSysColorBrush, BLACK_BRUSH, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HGDIOBJ,
+    BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, GetSysColorBrush, InvalidateRect,
+    SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, COLOR_WINDOW, DEFAULT_GUI_FONT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HGDIOBJ, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -29,6 +33,7 @@ use crate::backend::{
 const WINDOW_CLASS: windows::core::PCWSTR = w!("HiveControlConsole");
 const TILE_CLASS: windows::core::PCWSTR = w!("HiveControlVideoTile");
 const CONNECT_DIALOG_CLASS: windows::core::PCWSTR = w!("HiveControlConnectDialog");
+const STATUS_CLASS: windows::core::PCWSTR = w!("HiveControlTileStatus");
 const WM_APP_BACKEND: u32 = WM_APP + 1;
 const WM_APP_FOCUS_TILE: u32 = WM_APP + 2;
 const WM_APP_CONNECT_SUBMIT: u32 = WM_APP + 3;
@@ -68,7 +73,18 @@ const ID_CONNECT_PASSWORD_EDIT: i32 = 8002;
 struct Tile {
     info: SessionInfo,
     hwnd: HWND,
+    status_hwnd: HWND,
     decoder: Option<DisplaySession>,
+}
+
+#[derive(Default)]
+struct TileVideoStats {
+    window_start: Option<Instant>,
+    frames: u32,
+    bytes: u64,
+    fps: u32,
+    kbps: u32,
+    latency_ms: Option<u64>,
 }
 
 pub struct ConsoleState {
@@ -88,6 +104,7 @@ pub struct ConsoleState {
     zoomed: Option<SessionId>,
     last_error: Option<String>,
     sink_status: HashMap<SessionId, SinkStatus>,
+    video_stats: HashMap<SessionId, TileVideoStats>,
     groups: Vec<GroupInfo>,
     current_group: Option<GroupId>,
     alignment_pending: bool,
@@ -164,6 +181,7 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         zoomed: None,
         last_error: None,
         sink_status: HashMap::new(),
+        video_stats: HashMap::new(),
         groups: Vec::new(),
         current_group: None,
         alignment_pending: false,
@@ -244,9 +262,19 @@ fn register_classes(hinst: HINSTANCE) -> Result<()> {
             lpszClassName: CONNECT_DIALOG_CLASS,
             ..Default::default()
         };
+        let status = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tile_status_wndproc),
+            hInstance: hinst,
+            hCursor: arrow,
+            hbrBackground: brush,
+            lpszClassName: STATUS_CLASS,
+            ..Default::default()
+        };
         RegisterClassExW(&console) != 0
             && RegisterClassExW(&tile) != 0
             && RegisterClassExW(&dialog) != 0
+            && RegisterClassExW(&status) != 0
     });
     if registered {
         Ok(())
@@ -422,6 +450,7 @@ impl ConsoleState {
                 ConsoleEvent::SinkStatus { session, status } => {
                     self.last_error = None;
                     self.sink_status.insert(session, status);
+                    self.refresh_tile_status(session);
                     self.update_title();
                 }
                 ConsoleEvent::Error(error) => {
@@ -437,8 +466,10 @@ impl ConsoleState {
             self.update_session(info);
             return;
         }
+        let session = info.session;
         let control_id = self.next_control_id;
         self.next_control_id += 1;
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -451,7 +482,7 @@ impl ConsoleState {
                 10,
                 self.hwnd,
                 HMENU(control_id as *mut _),
-                GetModuleHandleW(None).unwrap_or_default(),
+                hinst,
                 None,
             )
         };
@@ -460,24 +491,59 @@ impl ConsoleState {
             self.update_title();
             return;
         };
+        let status_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                STATUS_CLASS,
+                &HSTRING::from(info.label.clone()),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                10,
+                22,
+                self.hwnd,
+                HMENU(control_id as *mut _),
+                hinst,
+                None,
+            )
+        };
+        let Ok(status_hwnd) = status_hwnd else {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            self.last_error = Some(format!(
+                "create tile status overlay for {}: {:?}",
+                info.label, status_hwnd
+            ));
+            self.update_title();
+            return;
+        };
+        unsafe {
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            SendMessageW(status_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
         self.by_control_id.insert(control_id, info.session);
         self.tiles.insert(
             info.session,
             Tile {
                 info,
                 hwnd,
+                status_hwnd,
                 decoder: None,
             },
         );
+        self.video_stats.insert(session, TileVideoStats::default());
         if self.focused.is_none() {
             self.focused = Some(self.tiles.keys().next().copied().unwrap());
         }
+        self.refresh_tile_status(session);
         self.layout_tiles();
         self.update_title();
     }
 
     fn update_session(&mut self, info: SessionInfo) {
-        let Some(tile) = self.tiles.get_mut(&info.session) else {
+        let session = info.session;
+        let Some(tile) = self.tiles.get_mut(&session) else {
             self.add_session(info);
             return;
         };
@@ -488,7 +554,22 @@ impl ConsoleState {
             tile.decoder = None;
         }
         tile.info = info;
+        self.refresh_tile_status(session);
         self.layout_tiles();
+    }
+
+    fn refresh_tile_status(&self, session: SessionId) {
+        let Some(tile) = self.tiles.get(&session) else {
+            return;
+        };
+        let text = tile_status_text(
+            &tile.info.label,
+            self.sink_status.get(&session),
+            self.video_stats.get(&session),
+        );
+        unsafe {
+            let _ = SetWindowTextW(tile.status_hwnd, &HSTRING::from(text));
+        }
     }
 
     fn remove_session(&mut self, session: SessionId) {
@@ -502,6 +583,7 @@ impl ConsoleState {
             }
             drop(tile.decoder);
             unsafe {
+                let _ = DestroyWindow(tile.status_hwnd);
                 let _ = DestroyWindow(tile.hwnd);
             }
         }
@@ -512,11 +594,13 @@ impl ConsoleState {
             self.zoomed = None;
         }
         self.sink_status.remove(&session);
+        self.video_stats.remove(&session);
         self.layout_tiles();
         self.update_title();
     }
 
     fn draw_frame(&mut self, session: SessionId, frame: hive_video::AssembledFrame) {
+        self.record_video_frame(session, frame.capture_us, frame.data.len() as u64);
         let Some(tile) = self.tiles.get_mut(&session) else {
             return;
         };
@@ -546,6 +630,47 @@ impl ConsoleState {
         }
     }
 
+    fn record_video_frame(&mut self, session: SessionId, capture_us: u64, bytes: u64) {
+        let now = Instant::now();
+        let mut refresh = false;
+        {
+            let stats = self.video_stats.entry(session).or_default();
+            let start = *stats.window_start.get_or_insert(now);
+            stats.frames = stats.frames.saturating_add(1);
+            stats.bytes = stats.bytes.saturating_add(bytes);
+            if capture_us > 1_000_000_000_000_000 {
+                let wall_us = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64;
+                let age_us = wall_us.saturating_sub(capture_us);
+                // Only show a plausible LAN latency. Larger values mean the two
+                // machines' wall clocks are not synchronized enough to measure it.
+                if age_us <= 5_000_000 {
+                    stats.latency_ms = Some(age_us / 1_000);
+                }
+            }
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed >= Duration::from_secs(1) {
+                let seconds = elapsed.as_secs_f64();
+                stats.fps = (f64::from(stats.frames) / seconds)
+                    .round()
+                    .clamp(0.0, f64::from(u32::MAX)) as u32;
+                stats.kbps = ((stats.bytes as f64 * 8.0 / 1_000.0) / seconds)
+                    .round()
+                    .clamp(0.0, f64::from(u32::MAX)) as u32;
+                stats.frames = 0;
+                stats.bytes = 0;
+                stats.window_start = Some(now);
+                refresh = true;
+            }
+        }
+        if refresh {
+            self.refresh_tile_status(session);
+            self.update_title();
+        }
+    }
     fn layout_tiles(&mut self) {
         let (width, height) = client_size(self.hwnd);
         let width = width.max(1) as i32;
@@ -555,9 +680,11 @@ impl ConsoleState {
                 let show = *session == zoomed;
                 unsafe {
                     let _ = ShowWindow(tile.hwnd, if show { SW_SHOW } else { SW_HIDE });
+                    let _ = ShowWindow(tile.status_hwnd, if show { SW_SHOW } else { SW_HIDE });
                 }
                 if show {
                     move_child(tile.hwnd, 0, 0, width, height);
+                    move_child(tile.status_hwnd, 0, 0, width.min(460), 24);
                 }
             }
             self.resize_visible_decoders();
@@ -581,11 +708,19 @@ impl ConsoleState {
             let show = position.is_some();
             unsafe {
                 let _ = ShowWindow(tile.hwnd, if show { SW_SHOW } else { SW_HIDE });
+                let _ = ShowWindow(tile.status_hwnd, if show { SW_SHOW } else { SW_HIDE });
             }
             if let Some(position) = position {
                 let column = position as i32 % columns;
                 let row = position as i32 / columns;
                 move_child(tile.hwnd, column * cell_w, row * cell_h, cell_w, cell_h);
+                move_child(
+                    tile.status_hwnd,
+                    column * cell_w,
+                    row * cell_h,
+                    cell_w.min(460),
+                    24,
+                );
             }
         }
         self.resize_visible_decoders();
@@ -1308,6 +1443,81 @@ unsafe extern "system" fn connect_dialog_wndproc(
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
+fn tile_status_text(
+    label: &str,
+    status: Option<&SinkStatus>,
+    stats: Option<&TileVideoStats>,
+) -> String {
+    let Some(status) = status else {
+        return label.to_owned();
+    };
+    let sink = match status.active {
+        Some(hive_protocol::sink::SinkKind::Software) => "软件重放",
+        Some(hive_protocol::sink::SinkKind::Km04) => "KM04 硬件",
+        None => "未检测到 KM04",
+    };
+    let mut text = format!("{label} · {sink}");
+    if status.fallback_active {
+        text.push_str(" · 软件回退");
+    }
+    if status.faulted {
+        text.push_str(" · 故障锁定");
+    }
+    if status.error_count > 0 {
+        text.push_str(&format!(" · 可能被拦截/错误计数 {}", status.error_count));
+    }
+    if let Some(stats) = stats {
+        if stats.fps > 0 || stats.kbps > 0 {
+            text.push_str(&format!(" · {} FPS · {} kbps", stats.fps, stats.kbps));
+        }
+        if let Some(latency_ms) = stats.latency_ms {
+            text.push_str(&format!(" · {latency_ms} ms"));
+        }
+    }
+    text
+}
+
+unsafe extern "system" fn tile_status_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut paint);
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+            let previous_font = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+            let _ = FillRect(hdc, &rect, brush);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, COLORREF(0x00ff_ffff));
+            let mut text: Vec<u16> = window_text(hwnd).encode_utf16().collect();
+            let mut text_rect = rect;
+            text_rect.left += 8;
+            text_rect.right -= 8;
+            let _ = DrawTextW(
+                hdc,
+                &mut text,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let _ = SelectObject(hdc, previous_font);
+            let _ = EndPaint(hwnd, &paint);
+            LRESULT(0)
+        }
+        WM_SETTEXT => {
+            let result = DefWindowProcW(hwnd, message, wparam, lparam);
+            let _ = InvalidateRect(hwnd, None, true);
+            result
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
 unsafe extern "system" fn tile_wndproc(
     hwnd: HWND,
     message: u32,
@@ -1356,5 +1566,62 @@ fn mode_name(mode: InputMode) -> &'static str {
         InputMode::GlobalBroadcast => "全局广播",
         InputMode::Targeted => "指定目标",
         InputMode::Paused => "暂停",
+    }
+}
+
+#[cfg(test)]
+mod status_badge_tests {
+    use super::*;
+    use hive_protocol::sink::SinkKind;
+
+    #[test]
+    fn tile_status_badge_reports_errors_fallback_and_missing_hardware() {
+        let failed = SinkStatus {
+            desired: SinkSelection::Km04,
+            active: Some(SinkKind::Km04),
+            hardware_present: true,
+            fallback_active: false,
+            faulted: true,
+            error_count: 3,
+        };
+        let text = tile_status_text("PC-01", Some(&failed), None);
+        assert!(text.starts_with("PC-01"));
+        assert!(text.contains("KM04"));
+        assert!(text.contains("故障锁定"));
+        assert!(text.contains("可能被拦截/错误计数 3"));
+
+        let fallback = SinkStatus {
+            desired: SinkSelection::Km04WithSoftwareFallback,
+            active: Some(SinkKind::Software),
+            hardware_present: true,
+            fallback_active: true,
+            faulted: false,
+            error_count: 1,
+        };
+        let text = tile_status_text("PC-02", Some(&fallback), None);
+        assert!(text.contains("软件回退"));
+        assert!(text.contains("软件重放"));
+
+        let missing = SinkStatus {
+            desired: SinkSelection::Km04,
+            active: None,
+            hardware_present: false,
+            fallback_active: false,
+            faulted: false,
+            error_count: 0,
+        };
+        assert!(tile_status_text("PC-03", Some(&missing), None).contains("未检测到 KM04"));
+
+        let stats = TileVideoStats {
+            fps: 30,
+            kbps: 4_200,
+            latency_ms: Some(18),
+            ..Default::default()
+        };
+        let text = tile_status_text("PC-04", Some(&failed), Some(&stats));
+        assert!(text.contains("30 FPS"));
+        assert!(text.contains("4200 kbps"));
+        assert!(text.contains("18 ms"));
+        assert_eq!(tile_status_text("PC-05", None, None), "PC-05");
     }
 }

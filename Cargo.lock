@@ -3336,6 +3336,7 @@ dependencies = [
  "hive-protocol",
  "hive-service",
  "hive-session",
+ "hive-sinks",
  "hive-transport",
  "hive-video",
  "serde",

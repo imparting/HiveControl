@@ -1,0 +1,188 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hive_console::backend::ConnectRequest;
+use hive_console::window;
+use hive_protocol::video::DisplayMode;
+use hive_sinks::{RecordingSink, SinkKind};
+use hive_transport::server::{serve_agent, AgentConfig};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+    WM_CLOSE, WM_COMMAND,
+};
+
+struct CloseGuard(HWND);
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostMessageW(self.0, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn find_process_window(class: PCWSTR) -> Option<HWND> {
+    let process_id = std::process::id();
+    let mut after = HWND::default();
+    loop {
+        let hwnd = unsafe { FindWindowExW(HWND::default(), after, class, PCWSTR::null()) }.ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut owner = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        }
+        if owner == process_id {
+            return Some(hwnd);
+        }
+        after = hwnd;
+    }
+}
+
+fn wait_for_window(class: PCWSTR, timeout: Duration) -> Option<HWND> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(hwnd) = find_process_window(class) {
+            return Some(hwnd);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_child(parent: HWND, class: PCWSTR, timeout: Duration) -> Option<HWND> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(hwnd) = unsafe { FindWindowExW(parent, HWND::default(), class, PCWSTR::null()) } {
+            if !hwnd.0.is_null() {
+                return Some(hwnd);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn window_text(hwnd: HWND) -> String {
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let count = GetWindowTextW(hwnd, &mut buffer);
+        String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+    }
+}
+
+#[test]
+fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x1234),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        display: DisplayMode {
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            primary: true,
+        },
+        video_source: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = runtime.spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+
+    let console_thread = std::thread::Builder::new()
+        .name("hive-console-window-test".into())
+        .spawn(move || {
+            window::run(Some(ConnectRequest {
+                address: address.to_string(),
+                password: "secret".into(),
+                label: "PC-TEST".into(),
+            }))
+        })
+        .unwrap();
+
+    let main = wait_for_window(w!("HiveControlConsole"), Duration::from_secs(5))
+        .expect("console main window was not created");
+    let _close = CloseGuard(main);
+    let tile = wait_for_child(main, w!("HiveControlVideoTile"), Duration::from_secs(5))
+        .expect("video tile was not created after Agent connected");
+    assert!(!tile.0.is_null());
+
+    let badge = wait_for_child(main, w!("HiveControlTileStatus"), Duration::from_secs(5))
+        .expect("tile status badge was not created");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let text = window_text(badge);
+        if text.contains("PC-TEST") && text.contains("软件重放") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "tile status badge did not receive live Sink status: {text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    unsafe {
+        let _ = PostMessageW(main, WM_COMMAND, WPARAM(7002), LPARAM(0));
+    }
+    let dialog = wait_for_window(w!("HiveControlConnectDialog"), Duration::from_secs(2))
+        .expect("connect dialog was not opened from the connection menu command");
+    unsafe {
+        let _ = PostMessageW(dialog, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let dialog_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let still_open = find_process_window(w!("HiveControlConnectDialog")).is_some();
+        if !still_open {
+            break;
+        }
+        assert!(
+            Instant::now() < dialog_deadline,
+            "connect dialog did not close after WM_CLOSE"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    unsafe {
+        let _ = PostMessageW(main, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while !console_thread.is_finished() {
+        assert!(
+            Instant::now() < close_deadline,
+            "console window did not close after WM_CLOSE"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    console_thread.join().unwrap().unwrap();
+
+    server.abort();
+    runtime.shutdown_timeout(Duration::from_secs(1));
+}

@@ -51,7 +51,8 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
 - A native Win32 control console with 1/4/9 tiles, zoom, policy menu, D3D11
   video rendering, global hotkeys, a native add-Agent dialog, force-takeover
   confirmation, display alignment/rollback, per-device/group targets, clipboard
-  sync and per-session Sink status polling.
+  sync and per-tile Sink/stream badges (selection, fallback, fault,
+  possible-interception errors, FPS/bitrate and clock-synchronised latency).
 - UTF-8 clipboard text bridging, display resolution alignment with automatic
   rollback, atomic Agent configuration replacement, role-aware logging and a
   Windows NSIS installer.
