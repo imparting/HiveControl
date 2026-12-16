@@ -28,8 +28,9 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
 - Video packetisation matching uulan's 8-byte UDP header, fragmentation,
   ordered reassembly, keyframe start, NACK generation, retransmit history and a
   continuous Host-side UDP receiver.
-- LAN discovery request/reply with TCP/media ports, primary display metadata and
-  Agent-enabled state.
+- LAN discovery request/reply with TCP/media ports, primary display metadata,
+  Agent-enabled state and a live Sink status snapshot (selection, hardware
+  presence, fallback/fault flags and aggregated error count).
 - Windows Desktop Duplication capture, D3D11 GPU conversion, Media Foundation
   H.264 encode/decode and D3D11 video rendering. NVENC and Quick Sync currently
   have explicit disabled placeholders; Media Foundation is the active backend.
@@ -41,12 +42,16 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   session worker in the active console session, and transports clipping,
   display-mode rollback and Sink status messages.
 - A GPUI launcher with live LAN discovery, address/password entry, device
-  selection and Agent enable/password controls. The Agent control attempts
+  selection, live local Sink status and Agent enable/password controls. The
+  release binary uses the Windows GUI subsystem so launching the UI does not
+  open a console window; debug builds keep the console attached for diagnostics.
+  The Agent control attempts
   direct write first and requests elevation through UAC when the protected
   configuration requires administrator access.
 - A native Win32 control console with 1/4/9 tiles, zoom, policy menu, D3D11
-  video rendering, global hotkeys, force-takeover confirmation, display
-  alignment/rollback, grouped targets, clipboard sync and Sink status polling.
+  video rendering, global hotkeys, a native add-Agent dialog, force-takeover
+  confirmation, display alignment/rollback, per-device/group targets, clipboard
+  sync and per-session Sink status polling.
 - UTF-8 clipboard text bridging, display resolution alignment with automatic
   rollback, atomic Agent configuration replacement, role-aware logging and a
   Windows NSIS installer.

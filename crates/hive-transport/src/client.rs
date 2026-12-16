@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 use crate::{read_frame, write_frame, TransportError};
 
+pub const DEFAULT_AGENT_PORT: u16 = 47810;
+
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error(transparent)]
@@ -55,6 +57,24 @@ pub struct AgentClient {
     udp_task: JoinHandle<()>,
 }
 
+pub fn normalize_agent_address(input: &str) -> String {
+    let value = input.trim();
+    if value.is_empty() || value.parse::<SocketAddr>().is_ok() {
+        return value.to_owned();
+    }
+    if value.starts_with('[') {
+        return if value.ends_with(']') {
+            format!("{value}:{DEFAULT_AGENT_PORT}")
+        } else {
+            value.to_owned()
+        };
+    }
+    match value.matches(':').count() {
+        0 => format!("{value}:{DEFAULT_AGENT_PORT}"),
+        1 => value.to_owned(),
+        _ => format!("[{value}]:{DEFAULT_AGENT_PORT}"),
+    }
+}
 impl AgentClient {
     pub async fn connect(address: impl ToSocketAddrs, password: &str) -> Result<Self, ClientError> {
         Self::connect_inner(address, password, false).await
@@ -747,5 +767,29 @@ impl From<std::io::Error> for ClientError {
 impl From<ProtocolError> for ClientError {
     fn from(error: ProtocolError) -> Self {
         Self::Transport(TransportError::Protocol(error))
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::normalize_agent_address;
+
+    #[test]
+    fn manual_addresses_accept_default_port_and_ipv6_forms() {
+        assert_eq!(
+            normalize_agent_address("192.168.1.20"),
+            "192.168.1.20:47810"
+        );
+        assert_eq!(
+            normalize_agent_address("pc-lab.example:50000"),
+            "pc-lab.example:50000"
+        );
+        assert_eq!(
+            normalize_agent_address("[fe80::1]:50000"),
+            "[fe80::1]:50000"
+        );
+        assert_eq!(normalize_agent_address("[fe80::1]"), "[fe80::1]:47810");
+        assert_eq!(normalize_agent_address("fe80::1"), "[fe80::1]:47810");
+        assert_eq!(normalize_agent_address(""), "");
     }
 }

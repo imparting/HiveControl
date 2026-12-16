@@ -11,9 +11,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use hive_console::backend::ConnectRequest;
 use hive_protocol::discovery::{AdvertisedDisplay, DEFAULT_DISCOVERY_PORT};
+use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_service::config::{
     read_config, write_config, write_config_to, AgentConfigFile, DEFAULT_LISTEN,
 };
+use hive_transport::client::normalize_agent_address;
 use hive_transport::discovery::{default_ipv4_targets, discover_once};
 
 use crate::model::{Page, UiModel};
@@ -138,6 +140,7 @@ struct DiscoveredDevice {
     address: String,
     name: String,
     displays: Vec<AdvertisedDisplay>,
+    sink_status: Option<SinkStatus>,
 }
 
 enum UiMessage {
@@ -170,6 +173,11 @@ impl MainView {
         });
         let agent_config = read_config();
         model.agent_enabled = agent_config.enabled;
+        model.agent_sink = if model.agent_enabled {
+            "等待本机 Agent 服务上报 Sink 状态".into()
+        } else {
+            "允许被控已关闭".into()
+        };
         let initial_agent_password = agent_config.password;
         let agent_password = cx.new(|cx| {
             let state = InputState::new(window, cx)
@@ -233,7 +241,21 @@ impl MainView {
                 } else {
                     format!("发现 {} 台在线设备", devices.len())
                 });
+                let local_name = std::env::var("COMPUTERNAME").ok();
+                let local_sink = local_name.as_ref().and_then(|name| {
+                    devices
+                        .iter()
+                        .find(|device| device.name.eq_ignore_ascii_case(name))
+                        .and_then(|device| device.sink_status.clone())
+                });
                 self.discovered = devices;
+                if let Some(status) = local_sink {
+                    self.model.agent_sink = format_sink_status(&status);
+                } else if self.model.agent_enabled {
+                    self.model.agent_sink = "等待本机 Agent 服务上报 Sink 状态".into();
+                } else {
+                    self.model.agent_sink = "允许被控已关闭".into();
+                }
             }
             UiMessage::Discovery(Err(error)) => {
                 self.discovering = false;
@@ -282,7 +304,7 @@ impl MainView {
             cx.notify();
             return;
         }
-        let address = self.address.read(cx).value().trim().to_owned();
+        let address = normalize_agent_address(&self.address.read(cx).value());
         let password = self.password.read(cx).value().to_string();
         if address.is_empty() {
             self.launch_notice = Some("请输入被控端地址".into());
@@ -608,6 +630,11 @@ impl MainView {
         self.model.agent_enabled = match &result {
             Ok(_) => enabled,
             Err(_) => !enabled,
+        };
+        self.model.agent_sink = if self.model.agent_enabled {
+            "等待本机 Agent 服务上报 Sink 状态".into()
+        } else {
+            "允许被控已关闭".into()
         };
         self.model.status_message = match result {
             Ok(SaveOutcome::Applied) if enabled => {
@@ -1032,12 +1059,39 @@ fn start_discovery(sender: futures_mpsc::UnboundedSender<UiMessage>) {
                         address: format!("{}:{}", agent.address.ip(), agent.reply.tcp_port),
                         name: agent.reply.name,
                         displays: agent.reply.displays,
+                        sink_status: agent.reply.sink_status,
                     })
                     .collect())
             })();
             let _ = sender.unbounded_send(UiMessage::Discovery(result));
         })
         .ok();
+}
+fn format_sink_status(status: &SinkStatus) -> String {
+    let desired = match status.desired {
+        SinkSelection::Software => "软件重放",
+        SinkSelection::Km04 => "KM04 硬件重放",
+        SinkSelection::Km04WithSoftwareFallback => "KM04 硬件重放（允许回退）",
+    };
+    let active = match status.active {
+        Some(SinkKind::Software) => "软件重放",
+        Some(SinkKind::Km04) => "KM04 硬件重放",
+        None => "未检测到 KM04",
+    };
+    let mut summary = format!("{active}（期望：{desired}）");
+    if status.fallback_active {
+        summary.push_str(" · 软件回退中");
+    }
+    if status.faulted {
+        summary.push_str(" · 故障锁定");
+    }
+    if status.error_count > 0 {
+        summary.push_str(&format!(" · 可能被拦截/错误计数 {}", status.error_count));
+    }
+    if !status.hardware_present && status.desired != SinkSelection::Software {
+        summary.push_str(" · 未检测到硬件");
+    }
+    summary
 }
 fn page_name(page: Page) -> &'static str {
     match page {

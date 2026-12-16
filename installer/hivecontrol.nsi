@@ -1,5 +1,7 @@
 Unicode true
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "x64.nsh"
 
 !define APP_NAME "HiveControl"
 !define APP_VERSION "0.1.0"
@@ -21,6 +23,12 @@ InstallDirRegKey HKLM "Software\HiveControl" "InstallDir"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+    ${IfNot} ${RunningX64}
+        MessageBox MB_OK|MB_ICONSTOP "HiveControl requires 64-bit Windows 10 or Windows 11."
+        Abort
+    ${EndIf}
+FunctionEnd
 Section "HiveControl" SecMain
     SetRegView 64
     SetOutPath "$INSTDIR"
@@ -64,6 +72,7 @@ Section "HiveControl" SecMain
     nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="HiveControl Agent UDP"'
     nsExec::ExecToLog 'netsh advfirewall firewall add rule name="HiveControl Agent UDP" dir=in action=allow protocol=UDP localport=47811-47812 profile=domain,private program="$INSTDIR\${APP_EXE}"'
 
+    SetShellVarContext all
     CreateDirectory "$SMPROGRAMS\HiveControl"
     CreateShortcut "$SMPROGRAMS\HiveControl\HiveControl.lnk" "$INSTDIR\${APP_EXE}" "ui"
     CreateShortcut "$DESKTOP\HiveControl.lnk" "$INSTDIR\${APP_EXE}" "ui"
@@ -77,6 +86,7 @@ Section "Uninstall"
     Sleep 500
     ExecWait 'netsh advfirewall firewall delete rule name="HiveControl Agent TCP"'
     ExecWait 'netsh advfirewall firewall delete rule name="HiveControl Agent UDP"'
+    SetShellVarContext all
     Delete "$SMPROGRAMS\HiveControl\HiveControl.lnk"
     RMDir "$SMPROGRAMS\HiveControl"
     Delete "$DESKTOP\HiveControl.lnk"

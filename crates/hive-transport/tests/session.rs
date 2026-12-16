@@ -365,6 +365,20 @@ async fn sink_selection_switches_the_live_agent_backend() {
     client.sync().await.unwrap();
     assert_eq!(hardware.snapshot().applied, vec![key(0x1e, true)]);
     assert!(software.snapshot().applied.is_empty());
+
+    hardware.fail_next_apply(hive_sinks::SinkError::Backend("hardware failed".into()));
+    client.send_input(&key(0x1f, true)).await.unwrap();
+    client.sync().await.unwrap();
+    let status = client.sink_status().await.unwrap();
+    assert!(status.faulted);
+    assert_eq!(status.error_count, 1);
+    assert!(!status.fallback_active);
+    // The failed fire-and-forget key must not leave an unsolicited error that
+    // poisons the next request/response command on the control stream.
+    client
+        .set_video_profile(VideoProfile::solo())
+        .await
+        .unwrap();
     server.abort();
 }
 

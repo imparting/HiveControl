@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::sink::{SinkKind, SinkSelection, SinkStatus};
 use crate::NO_UDP_MAGIC;
 
 pub const D_REQUEST: u8 = 0x30;
 pub const D_REPLY: u8 = 0x31;
-pub const DISCOVERY_VERSION: u16 = 1;
+pub const DISCOVERY_VERSION: u16 = 2;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 47812;
 const HEADER_LEN: usize = 8;
 
@@ -27,6 +28,7 @@ pub struct DiscoveryReply {
     pub name: String,
     pub displays: Vec<AdvertisedDisplay>,
     pub agent_enabled: bool,
+    pub sink_status: Option<SinkStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -88,7 +90,68 @@ pub fn encode_reply(reply: &DiscoveryReply) -> Result<Vec<u8>, DiscoveryError> {
         push_str8(&mut bytes, &display.name)?;
     }
     bytes.push(u8::from(reply.agent_enabled));
+    match &reply.sink_status {
+        Some(status) => {
+            bytes.push(1);
+            encode_sink_status(&mut bytes, status)?;
+        }
+        None => bytes.push(0),
+    }
     Ok(bytes)
+}
+
+fn encode_sink_status(bytes: &mut Vec<u8>, status: &SinkStatus) -> Result<(), DiscoveryError> {
+    bytes.push(match status.desired {
+        SinkSelection::Software => 0,
+        SinkSelection::Km04 => 1,
+        SinkSelection::Km04WithSoftwareFallback => 2,
+    });
+    bytes.push(match status.active {
+        Some(SinkKind::Software) => 0,
+        Some(SinkKind::Km04) => 1,
+        None => 255,
+    });
+    let mut flags = 0u8;
+    if status.hardware_present {
+        flags |= 1;
+    }
+    if status.fallback_active {
+        flags |= 2;
+    }
+    if status.faulted {
+        flags |= 4;
+    }
+    bytes.push(flags);
+    bytes.extend_from_slice(&status.error_count.to_le_bytes());
+    Ok(())
+}
+
+fn decode_sink_status(cursor: &mut Cursor<'_>) -> Result<SinkStatus, DiscoveryError> {
+    let desired = match cursor.u8()? {
+        0 => SinkSelection::Software,
+        1 => SinkSelection::Km04,
+        2 => SinkSelection::Km04WithSoftwareFallback,
+        _ => return Err(DiscoveryError::InvalidData("unknown sink selection")),
+    };
+    let active = match cursor.u8()? {
+        0 => Some(SinkKind::Software),
+        1 => Some(SinkKind::Km04),
+        255 => None,
+        _ => return Err(DiscoveryError::InvalidData("unknown active sink")),
+    };
+    let flags = cursor.u8()?;
+    if flags & !7 != 0 {
+        return Err(DiscoveryError::InvalidData("unknown sink status flags"));
+    }
+    let error_count = cursor.u64()?;
+    Ok(SinkStatus {
+        desired,
+        active,
+        hardware_present: flags & 1 != 0,
+        fallback_active: flags & 2 != 0,
+        faulted: flags & 4 != 0,
+        error_count,
+    })
 }
 
 pub fn decode_reply(bytes: &[u8]) -> Result<DiscoveryReply, DiscoveryError> {
@@ -117,6 +180,15 @@ pub fn decode_reply(bytes: &[u8]) -> Result<DiscoveryReply, DiscoveryError> {
         });
     }
     let agent_enabled = cursor.u8()? != 0;
+    let sink_status = match cursor.u8()? {
+        0 => None,
+        1 => Some(decode_sink_status(&mut cursor)?),
+        _ => {
+            return Err(DiscoveryError::InvalidData(
+                "invalid sink status presence flag",
+            ))
+        }
+    };
     if cursor.remaining() != 0 {
         return Err(DiscoveryError::TrailingBytes);
     }
@@ -127,6 +199,7 @@ pub fn decode_reply(bytes: &[u8]) -> Result<DiscoveryReply, DiscoveryError> {
         name,
         displays,
         agent_enabled,
+        sink_status,
     })
 }
 
@@ -195,6 +268,13 @@ impl<'a> Cursor<'a> {
     fn u32(&mut self) -> Result<u32, DiscoveryError> {
         let bytes = self.take(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, DiscoveryError> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
     }
 
     fn str8(&mut self) -> Result<String, DiscoveryError> {

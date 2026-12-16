@@ -8,13 +8,17 @@ use hive_protocol::sink::{SinkSelection, SinkStatus};
 use hive_protocol::SessionId;
 use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
+use hive_transport::client::normalize_agent_address;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
+use windows::Win32::Graphics::Gdi::{
+    GetStockObject, GetSysColorBrush, BLACK_BRUSH, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HGDIOBJ,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::backend::{
@@ -24,8 +28,11 @@ use crate::backend::{
 
 const WINDOW_CLASS: windows::core::PCWSTR = w!("HiveControlConsole");
 const TILE_CLASS: windows::core::PCWSTR = w!("HiveControlVideoTile");
+const CONNECT_DIALOG_CLASS: windows::core::PCWSTR = w!("HiveControlConnectDialog");
 const WM_APP_BACKEND: u32 = WM_APP + 1;
 const WM_APP_FOCUS_TILE: u32 = WM_APP + 2;
+const WM_APP_CONNECT_SUBMIT: u32 = WM_APP + 3;
+const WM_APP_CONNECT_DIALOG_CLOSED: u32 = WM_APP + 4;
 const TIMER_INPUT: usize = 1;
 
 const ID_LAYOUT_1: usize = 1001;
@@ -53,6 +60,10 @@ const ID_ALIGN_DISPLAYS: usize = 6001;
 const ID_CONFIRM_ALIGNMENT: usize = 6002;
 const ID_ROLLBACK_ALIGNMENT: usize = 6003;
 const ID_FORCE_TAKEOVER: usize = 7001;
+const ID_CONNECT_AGENT: usize = 7002;
+
+const ID_CONNECT_ADDRESS_EDIT: i32 = 8001;
+const ID_CONNECT_PASSWORD_EDIT: i32 = 8002;
 
 struct Tile {
     info: SessionInfo,
@@ -76,12 +87,13 @@ pub struct ConsoleState {
     focused: Option<SessionId>,
     zoomed: Option<SessionId>,
     last_error: Option<String>,
-    sink_status: Option<(SessionId, SinkStatus)>,
+    sink_status: HashMap<SessionId, SinkStatus>,
     groups: Vec<GroupInfo>,
     current_group: Option<GroupId>,
     alignment_pending: bool,
     alignment_notice: Option<String>,
     occupied_request: Option<ConnectRequest>,
+    connect_dialog: Option<HWND>,
 }
 
 pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
@@ -151,12 +163,13 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         focused: None,
         zoomed: None,
         last_error: None,
-        sink_status: None,
+        sink_status: HashMap::new(),
         groups: Vec::new(),
         current_group: None,
         alignment_pending: false,
         alignment_notice: None,
         occupied_request: None,
+        connect_dialog: None,
     });
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -172,8 +185,15 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
     let mut message = MSG::default();
     unsafe {
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
+            let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ConsoleState;
+            let dialog_handled = !state.is_null()
+                && (*state)
+                    .connect_dialog
+                    .is_some_and(|dialog| IsDialogMessageW(dialog, &message).as_bool());
+            if !dialog_handled {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
     }
     Ok(())
@@ -214,7 +234,19 @@ fn register_classes(hinst: HINSTANCE) -> Result<()> {
             lpszClassName: TILE_CLASS,
             ..Default::default()
         };
-        RegisterClassExW(&console) != 0 && RegisterClassExW(&tile) != 0
+        let dialog = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(connect_dialog_wndproc),
+            hInstance: hinst,
+            hCursor: arrow,
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            lpszClassName: CONNECT_DIALOG_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&console) != 0
+            && RegisterClassExW(&tile) != 0
+            && RegisterClassExW(&dialog) != 0
     });
     if registered {
         Ok(())
@@ -287,6 +319,12 @@ fn install_menu(hwnd: HWND) -> Result<()> {
             MF_POPUP,
             resolution.0 as usize,
             &HSTRING::from("分辨率"),
+        )?;
+        AppendMenuW(
+            connection,
+            MF_STRING,
+            ID_CONNECT_AGENT,
+            &HSTRING::from("连接新从机..."),
         )?;
         AppendMenuW(
             connection,
@@ -383,7 +421,7 @@ impl ConsoleState {
                 }
                 ConsoleEvent::SinkStatus { session, status } => {
                     self.last_error = None;
-                    self.sink_status = Some((session, status));
+                    self.sink_status.insert(session, status);
                     self.update_title();
                 }
                 ConsoleEvent::Error(error) => {
@@ -473,6 +511,7 @@ impl ConsoleState {
         if self.zoomed == Some(session) {
             self.zoomed = None;
         }
+        self.sink_status.remove(&session);
         self.layout_tiles();
         self.update_title();
     }
@@ -683,15 +722,10 @@ impl ConsoleState {
             .map(|group| group.name.as_str())
             .unwrap_or("无");
         let sink = self
-            .sink_status
-            .as_ref()
-            .and_then(|(_, status)| status.active)
-            .map(|sink| sink.label())
-            .unwrap_or("未知");
-        let sink = self
-            .sink_status
-            .as_ref()
-            .map(|(_, status)| {
+            .focused
+            .and_then(|session| self.sink_status.get(&session))
+            .or_else(|| self.sink_status.values().next())
+            .map(|status| {
                 let mut summary = status
                     .active
                     .map(|kind| kind.label().to_owned())
@@ -710,7 +744,7 @@ impl ConsoleState {
                 }
                 summary
             })
-            .unwrap_or_else(|| sink.to_owned());
+            .unwrap_or_else(|| "未知".to_owned());
         let title = format!(
             "HiveControl 控制台 — {} — {} — 分组:{} — Sink:{} — {}",
             mode_name(self.mode),
@@ -817,6 +851,7 @@ impl ConsoleState {
             }
             ID_GROUP_TARGET => self.apply_group_mode(InputMode::Targeted),
             ID_GROUP_FOCUS_BROADCAST => self.apply_group_mode(InputMode::FocusBroadcast),
+            ID_CONNECT_AGENT => self.open_connect_dialog(),
             ID_FORCE_TAKEOVER => {
                 let Some(request) = self.occupied_request.clone() else {
                     self.last_error = Some("当前没有等待强制接管的目标".into());
@@ -896,6 +931,202 @@ impl ConsoleState {
                 .send(ConsoleCommand::SetSink { session, selection });
         }
     }
+    fn open_connect_dialog(&mut self) {
+        if let Some(existing) = self.connect_dialog {
+            unsafe {
+                let _ = SetForegroundWindow(existing);
+                let _ = SetFocus(existing);
+            }
+            return;
+        }
+        let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default() }.into();
+        let mut parent_rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut parent_rect);
+        }
+        let width = 700;
+        let height = 235;
+        let x = (parent_rect.left + parent_rect.right - width) / 2;
+        let y = (parent_rect.top + parent_rect.bottom - height) / 2;
+        let dialog = unsafe {
+            CreateWindowExW(
+                WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+                CONNECT_DIALOG_CLASS,
+                &HSTRING::from("连接新从机"),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                x,
+                y,
+                width,
+                height,
+                self.hwnd,
+                None,
+                hinst,
+                None,
+            )
+        };
+        let Ok(dialog) = dialog else {
+            self.last_error = Some(format!("创建连接对话框失败：{dialog:?}"));
+            self.update_title();
+            return;
+        };
+        let result = (|| -> Result<HWND> {
+            let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+            let label_style = WS_CHILD | WS_VISIBLE;
+            let edit_style = WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+            let password_style = edit_style | WINDOW_STYLE(ES_PASSWORD as u32);
+            create_dialog_control(
+                dialog,
+                w!("STATIC"),
+                "从机地址（IP[:端口]）",
+                label_style,
+                18,
+                20,
+                150,
+                22,
+                0,
+                font,
+                hinst,
+            )?;
+            let address = create_dialog_control(
+                dialog,
+                w!("EDIT"),
+                "",
+                edit_style,
+                175,
+                16,
+                500,
+                26,
+                ID_CONNECT_ADDRESS_EDIT as usize,
+                font,
+                hinst,
+            )?;
+            create_dialog_control(
+                dialog,
+                w!("STATIC"),
+                "连接密码",
+                label_style,
+                18,
+                60,
+                150,
+                22,
+                0,
+                font,
+                hinst,
+            )?;
+            create_dialog_control(
+                dialog,
+                w!("EDIT"),
+                "",
+                password_style,
+                175,
+                56,
+                500,
+                26,
+                ID_CONNECT_PASSWORD_EDIT as usize,
+                font,
+                hinst,
+            )?;
+            create_dialog_control(
+                dialog,
+                w!("BUTTON"),
+                "连接",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                470,
+                112,
+                95,
+                30,
+                IDOK.0 as usize,
+                font,
+                hinst,
+            )?;
+            create_dialog_control(
+                dialog,
+                w!("BUTTON"),
+                "取消",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                575,
+                112,
+                95,
+                30,
+                IDCANCEL.0 as usize,
+                font,
+                hinst,
+            )?;
+            Ok(address)
+        })();
+        let address = match result {
+            Ok(address) => address,
+            Err(error) => {
+                unsafe {
+                    let _ = DestroyWindow(dialog);
+                }
+                self.last_error = Some(format!("初始化连接对话框失败：{error:#}"));
+                self.update_title();
+                return;
+            }
+        };
+        self.connect_dialog = Some(dialog);
+        unsafe {
+            let _ = EnableWindow(self.hwnd, false);
+            let _ = ShowWindow(dialog, SW_SHOW);
+            let _ = SetForegroundWindow(dialog);
+            let _ = SetFocus(address);
+        }
+    }
+
+    fn submit_connect_dialog(&mut self, dialog: HWND) {
+        let address_edit = unsafe { GetDlgItem(dialog, ID_CONNECT_ADDRESS_EDIT) };
+        let password_edit = unsafe { GetDlgItem(dialog, ID_CONNECT_PASSWORD_EDIT) };
+        let (Ok(address_edit), Ok(password_edit)) = (address_edit, password_edit) else {
+            return;
+        };
+        let address = normalize_agent_address(&window_text(address_edit));
+        let password = window_text(password_edit);
+        if address.is_empty() {
+            unsafe {
+                let _ = MessageBoxW(
+                    dialog,
+                    &HSTRING::from("请输入从机地址。"),
+                    &HSTRING::from("连接新从机"),
+                    MB_OK | MB_ICONWARNING,
+                );
+                let _ = SetFocus(address_edit);
+            }
+            return;
+        }
+        if password.is_empty() {
+            unsafe {
+                let _ = MessageBoxW(
+                    dialog,
+                    &HSTRING::from("请输入连接密码。"),
+                    &HSTRING::from("连接新从机"),
+                    MB_OK | MB_ICONWARNING,
+                );
+                let _ = SetFocus(password_edit);
+            }
+            return;
+        }
+        let label = address.clone();
+        self.last_error = Some(format!("正在连接 {address}…"));
+        self.update_title();
+        let _ = self.backend.send(ConsoleCommand::Connect(ConnectRequest {
+            address,
+            password,
+            label,
+        }));
+        if self.connect_dialog == Some(dialog) {
+            unsafe {
+                let _ = DestroyWindow(dialog);
+                let _ = EnableWindow(self.hwnd, true);
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+            self.connect_dialog = None;
+        }
+    }
     fn close(&mut self) {
         self.input.set_mode(CaptureMode::Mirror);
         if self.alignment_pending {
@@ -968,10 +1199,115 @@ unsafe extern "system" fn console_wndproc(
             }
             LRESULT(0)
         }
+        WM_APP_CONNECT_SUBMIT => {
+            (*pointer).submit_connect_dialog(HWND(wparam.0 as *mut _));
+            LRESULT(0)
+        }
+        WM_APP_CONNECT_DIALOG_CLOSED => {
+            (*pointer).connect_dialog = None;
+            unsafe {
+                let _ = EnableWindow(hwnd, true);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let _ = PostMessageW(hwnd, WM_APP_BACKEND, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn create_dialog_control(
+    parent: HWND,
+    class: windows::core::PCWSTR,
+    text: &str,
+    style: WINDOW_STYLE,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    id: usize,
+    font: HGDIOBJ,
+    hinst: HINSTANCE,
+) -> Result<HWND> {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            &HSTRING::from(text),
+            style,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            HMENU(id as *mut core::ffi::c_void),
+            hinst,
+            None,
+        )
+    }
+    .with_context(|| format!("create dialog control {text}"))?;
+    unsafe {
+        SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    }
+    Ok(hwnd)
+}
+
+fn window_text(hwnd: HWND) -> String {
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let count = GetWindowTextW(hwnd, &mut buffer);
+        String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+    }
+}
+
+unsafe fn destroy_connect_dialog(hwnd: HWND) {
+    let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+    let _ = DestroyWindow(hwnd);
+    if !owner.0.is_null() {
+        let _ = PostMessageW(
+            owner,
+            WM_APP_CONNECT_DIALOG_CLOSED,
+            WPARAM(hwnd.0 as usize),
+            LPARAM(0),
+        );
+    }
+}
+
+unsafe extern "system" fn connect_dialog_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xffff) as i32;
+            if id == IDOK.0 {
+                if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                    let _ = PostMessageW(
+                        owner,
+                        WM_APP_CONNECT_SUBMIT,
+                        WPARAM(hwnd.0 as usize),
+                        LPARAM(0),
+                    );
+                }
+            } else if id == IDCANCEL.0 {
+                destroy_connect_dialog(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            destroy_connect_dialog(hwnd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
 unsafe extern "system" fn tile_wndproc(
     hwnd: HWND,
     message: u32,

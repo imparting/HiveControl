@@ -371,7 +371,7 @@ pub async fn serve_agent_with_udp(
                         source,
                         &udp,
                         &runtime,
-                        &config.sink,
+                        &config,
                     )
                     .await;
                 }
@@ -385,7 +385,7 @@ async fn handle_udp_datagram(
     source: SocketAddr,
     socket: &UdpSocket,
     runtime: &AgentRuntime,
-    sink: &Arc<dyn InputSink>,
+    config: &AgentConfig,
 ) {
     let Ok(packet) = decode_datagram(bytes) else {
         return;
@@ -432,7 +432,14 @@ async fn handle_udp_datagram(
             && coordinator.active().is_some_and(|lease| !lease.paused)
     };
     if active {
-        let _ = sink.apply(&event);
+        if let Err(error) = config.sink.apply(&event) {
+            agent_log(
+                config,
+                "error",
+                "sink_failed",
+                &format!("UDP input sink failed: {error}"),
+            );
+        }
     }
 }
 async fn handle_connection(
@@ -1363,15 +1370,15 @@ async fn active_loop(
                     continue;
                 }
                 if let Err(error) = config.sink.apply(&event) {
+                    // Input frames are fire-and-forget. Never enqueue an
+                    // unsolicited control error for each failed key; the Host
+                    // polls the aggregated SinkStatus instead.
                     agent_log(
                         config,
                         "error",
                         "sink_failed",
                         &format!("input sink failed: {error}"),
                     );
-                    sender
-                        .send_error(0, "sink_failed", &format!("input sink failed: {error}"))
-                        .await?;
                 }
             }
         }

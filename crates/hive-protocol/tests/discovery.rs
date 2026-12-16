@@ -2,6 +2,7 @@ use hive_protocol::discovery::{
     decode_reply, decode_request, encode_reply, encode_request, AdvertisedDisplay, DiscoveryReply,
     DISCOVERY_VERSION, D_REPLY, D_REQUEST,
 };
+use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_protocol::NO_UDP_MAGIC;
 
 #[test]
@@ -29,6 +30,14 @@ fn discovery_reply_round_trips_media_port_and_primary_display() {
             name: "Primary".into(),
         }],
         agent_enabled: true,
+        sink_status: Some(SinkStatus {
+            desired: SinkSelection::Km04,
+            active: Some(SinkKind::Km04),
+            hardware_present: true,
+            fallback_active: false,
+            faulted: false,
+            error_count: 3,
+        }),
     };
     let bytes = encode_reply(&reply).unwrap();
     assert_eq!(bytes[2], D_REPLY);
@@ -48,6 +57,7 @@ fn discovery_packets_reject_wrong_magic_type_and_trailing_bytes() {
         name: "PC".into(),
         displays: vec![],
         agent_enabled: false,
+        sink_status: None,
     };
     let mut bytes = encode_reply(&reply).unwrap();
     bytes[2] = D_REQUEST;

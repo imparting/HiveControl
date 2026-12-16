@@ -175,7 +175,7 @@ impl UiModel {
             tiles,
             agent_enabled: false,
             agent_password: "••••••••".into(),
-            agent_sink: "KM04 HardwareSink（未检测到设备）".into(),
+            agent_sink: "等待检测".into(),
             agent_port: 47810,
             groups: vec![
                 GroupModel {

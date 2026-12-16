@@ -6,6 +6,7 @@ use std::time::Duration;
 use hive_protocol::discovery::{
     decode_reply, decode_request, encode_reply, encode_request, DiscoveryReply,
 };
+use hive_protocol::sink::SinkStatus;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
@@ -28,6 +29,23 @@ pub async fn serve_discovery(socket: UdpSocket, reply: DiscoveryReply) -> io::Re
     }
 }
 
+pub async fn serve_discovery_with_status(
+    socket: UdpSocket,
+    mut reply: DiscoveryReply,
+    status: impl Fn() -> SinkStatus + Send + Sync,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 512];
+    loop {
+        let (length, source) = socket.recv_from(&mut buffer).await?;
+        if decode_request(&buffer[..length]).is_err() {
+            continue;
+        }
+        reply.sink_status = Some(status());
+        let encoded = encode_reply(&reply)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let _ = socket.send_to(&encoded, source).await;
+    }
+}
 pub fn default_ipv4_targets(port: u16) -> Vec<SocketAddr> {
     vec![
         SocketAddr::from(([255, 255, 255, 255], port)),

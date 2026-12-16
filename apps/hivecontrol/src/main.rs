@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -10,8 +12,8 @@ use hive_service::config::{read_config_from, write_config};
 use hive_sinks::km04::{windows::WindowsKm04Backend, DisplayGeometry, Km04Sink};
 use hive_sinks::software::WindowsSoftwareSink;
 use hive_sinks::{InputSink, ManagedSink, SinkControl};
-use hive_transport::client::AgentClient;
-use hive_transport::discovery::serve_discovery;
+use hive_transport::client::{normalize_agent_address, AgentClient};
+use hive_transport::discovery::serve_discovery_with_status;
 use hive_transport::server::{
     serve_agent_with_udp, AgentConfig, AgentLogger, AgentVideoSource, ClipboardAccess,
     DisplayControl,
@@ -28,6 +30,7 @@ fn main() -> anyhow::Result<()> {
         CliCommand::Ui => hive_ui::run(UiModel::demo()),
         CliCommand::MediaProbe => run_media_probe()?,
         CliCommand::Control { address, password } => {
+            let address = normalize_agent_address(&address);
             hive_console::window::run(Some(ConnectRequest {
                 label: address.clone(),
                 address,
@@ -35,7 +38,10 @@ fn main() -> anyhow::Result<()> {
             }))?;
         }
         CliCommand::ConnectProbe { address, password } => {
-            runtime()?.block_on(run_connect_probe(address, password))?;
+            runtime()?.block_on(run_connect_probe(
+                normalize_agent_address(&address),
+                password,
+            ))?;
         }
         CliCommand::SelfTest => {
             runtime()?.block_on(hivecontrol::run_self_test())?;
@@ -198,7 +204,7 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
         refresh_hz: 60,
         primary: display.main,
     };
-    let announcement = DiscoveryReply {
+    let mut announcement = DiscoveryReply {
         version: DISCOVERY_VERSION,
         tcp_port: tcp.port(),
         media_port,
@@ -212,6 +218,7 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
             name: display.name.clone(),
         }],
         agent_enabled: true,
+        sink_status: None,
     };
     let software: Arc<dyn InputSink> = Arc::new(WindowsSoftwareSink::new(display.rect));
     let hardware = open_km04(display_mode);
@@ -219,6 +226,8 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
     let managed = Arc::new(ManagedSink::new(software, hardware));
     let sink: Arc<dyn InputSink> = managed.clone();
     let sink_control: Arc<dyn SinkControl> = managed.clone();
+    announcement.sink_status = Some(sink_control.status());
+    let discovery_sink_control = sink_control.clone();
     let _ = hive_service::logging::append_event(
         hive_service::logging::AGENT_LOG_FILE,
         "info",
@@ -237,7 +246,11 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
             "未检测到设备"
         }
     );
-    let discovery_task = tokio::spawn(serve_discovery(discovery, announcement));
+    let discovery_task = tokio::spawn(serve_discovery_with_status(
+        discovery,
+        announcement,
+        move || discovery_sink_control.status(),
+    ));
     println!("Agent listening on {tcp} (UDP {media_port}, discovery {discovery_port})");
     let result = serve_agent_with_udp(
         listener,
