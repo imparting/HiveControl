@@ -200,6 +200,30 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    server.abort();
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    let disconnect_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let tile_present = unsafe {
+            FindWindowExW(
+                main,
+                HWND::default(),
+                w!("HiveControlVideoTile"),
+                PCWSTR::null(),
+            )
+        }
+        .ok()
+        .is_some_and(|hwnd| !hwnd.0.is_null());
+        if !tile_present {
+            break;
+        }
+        assert!(
+            Instant::now() < disconnect_deadline,
+            "disconnected Agent tile was not removed from the console"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
     unsafe {
         let _ = PostMessageW(main, WM_CLOSE, WPARAM(0), LPARAM(0));
     }
@@ -212,7 +236,4 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         std::thread::sleep(Duration::from_millis(25));
     }
     console_thread.join().unwrap().unwrap();
-
-    server.abort();
-    runtime.shutdown_timeout(Duration::from_secs(1));
 }

@@ -220,8 +220,28 @@ async fn run_backend(
                 if last_sink_poll.elapsed() >= std::time::Duration::from_secs(2) {
                     last_sink_poll = std::time::Instant::now();
                     for session in pool.session_ids() {
-                        if let Ok(status) = pool.sink_status(session).await {
-                            send_event(&events, &notify, ConsoleEvent::SinkStatus { session, status });
+                        match pool.sink_status(session).await {
+                            Ok(status) => send_event(
+                                &events,
+                                &notify,
+                                ConsoleEvent::SinkStatus { session, status },
+                            ),
+                            Err(error) if session_failure_disconnects(&error) => {
+                                let _ = pool.disconnect(session).await;
+                                send_event(
+                                    &events,
+                                    &notify,
+                                    ConsoleEvent::SessionDisconnected(session),
+                                );
+                                emit_policy(&pool, &events, &notify);
+                                emit_groups(&pool, &events, &notify);
+                                send_event(
+                                    &events,
+                                    &notify,
+                                    ConsoleEvent::Error(format!("连接已断开：{error}")),
+                                );
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -236,6 +256,12 @@ async fn run_backend(
     }
 }
 
+fn session_failure_disconnects(error: &PoolError) -> bool {
+    matches!(
+        error,
+        PoolError::Client(client) if !matches!(client, ClientError::Server { .. })
+    )
+}
 async fn handle_command(
     pool: &mut HostPool,
     command: ConsoleCommand,
@@ -739,5 +765,28 @@ fn send_event(
 ) {
     if events.send(event).is_ok() {
         notify();
+    }
+}
+
+#[cfg(test)]
+mod disconnect_classification_tests {
+    use super::*;
+    use hive_transport::TransportError;
+
+    #[test]
+    fn transport_failures_disconnect_but_server_command_errors_do_not() {
+        assert!(session_failure_disconnects(&PoolError::Client(
+            ClientError::Transport(TransportError::ConnectionClosed)
+        )));
+        assert!(session_failure_disconnects(&PoolError::Client(
+            ClientError::Kicked
+        )));
+        assert!(!session_failure_disconnects(&PoolError::Client(
+            ClientError::Server {
+                code: "sink_switch_failed".into(),
+                message: "busy".into(),
+            }
+        )));
+        assert!(!session_failure_disconnects(&PoolError::UnknownSession));
     }
 }

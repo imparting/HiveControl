@@ -162,7 +162,13 @@ impl HostPool {
         let Some(mut handle) = self.sessions.remove(&session_id) else {
             return Err(PoolError::UnknownSession);
         };
-        let _ = handle.client.release_all().await;
+        // A dead or half-open viewer must not block the UI while it is being
+        // removed; closing the socket releases the Agent-side lease regardless.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            handle.client.release_all(),
+        )
+        .await;
         drop(handle);
         self.policy.remove_session(session_id)?;
         let result = self.apply_current_plan().await;
