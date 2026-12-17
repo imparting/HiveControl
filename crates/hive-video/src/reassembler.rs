@@ -3,7 +3,12 @@ use std::collections::BTreeMap;
 use crate::packet::{Nack, VideoPacket, MAX_FRAME_BYTES};
 use crate::{VideoError, MAX_VIDEO_PAYLOAD, SMALL_VIDEO_PAYLOAD};
 
-const NACK_INTERVAL_MS: u64 = 20;
+const FIRST_NACK_MS: u64 = 4;
+const NACK_RETRY_MS: u64 = 20;
+const HEARTBEAT_NACK_DEDUPE_MS: u64 = 4;
+const PREDICTION_STALL_MS: u64 = 60;
+const KEYFRAME_STALL_MS: u64 = 150;
+const MAX_FRAME_AGE_MS: u64 = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledFrame {
@@ -17,6 +22,7 @@ pub struct AssembledFrame {
 pub enum ReassemblyEvent {
     Frame(AssembledFrame),
     Nack(Nack),
+    NeedKeyframe,
 }
 
 struct Assembly {
@@ -28,6 +34,7 @@ struct Assembly {
     last_len: usize,
     key: bool,
     capture_us: u64,
+    first_seen_ms: u64,
     last_progress_ms: u64,
     last_nack_ms: Option<u64>,
 }
@@ -100,6 +107,7 @@ impl Reassembler {
                 last_len: 0,
                 key: packet.key,
                 capture_us: packet.capture_us,
+                first_seen_ms: now_ms,
                 last_progress_ms: now_ms,
                 last_nack_ms: None,
             });
@@ -141,11 +149,42 @@ impl Reassembler {
         let Some(assembly) = self.frames.get_mut(&next) else {
             return Ok(Vec::new());
         };
-        if assembly.complete()
-            || now_ms.saturating_sub(assembly.last_progress_ms) < NACK_INTERVAL_MS
+        if assembly.complete() {
+            return Ok(Vec::new());
+        }
+        let stall_limit = if assembly.key || assembly.count > 80 {
+            KEYFRAME_STALL_MS
+        } else {
+            PREDICTION_STALL_MS
+        };
+        let stalled = now_ms.saturating_sub(assembly.last_progress_ms) >= stall_limit;
+        let too_old = now_ms.saturating_sub(assembly.first_seen_ms) >= MAX_FRAME_AGE_MS;
+        if stalled || too_old {
+            // The retransmit history is finite. Once this head can no longer
+            // be repaired in time, abandon it and resume at a fresh keyframe
+            // rather than freezing on one lost fragment forever.
+            self.frames.remove(&next);
+            let newer_key = self
+                .frames
+                .iter()
+                .rev()
+                .find(|(id, assembly)| **id > next && assembly.complete() && assembly.key)
+                .map(|(id, _)| *id);
+            if let Some(key_id) = newer_key {
+                self.drop_before(key_id);
+                self.next = Some(key_id);
+            } else {
+                self.frames.clear();
+                self.next = None;
+            }
+            let mut events = vec![ReassemblyEvent::NeedKeyframe];
+            self.try_deliver(&mut events);
+            return Ok(events);
+        }
+        if now_ms.saturating_sub(assembly.last_progress_ms) < FIRST_NACK_MS
             || assembly
                 .last_nack_ms
-                .is_some_and(|last| now_ms.saturating_sub(last) < NACK_INTERVAL_MS)
+                .is_some_and(|last| now_ms.saturating_sub(last) < NACK_RETRY_MS)
         {
             return Ok(Vec::new());
         }
@@ -154,6 +193,36 @@ impl Reassembler {
             frame_id: next,
             indices: assembly.missing(),
         })])
+    }
+
+    /// A frame-end heartbeat says the host finished sending `last_frame_id`.
+    /// Any fragments still missing from that frame (or an older one) are
+    /// definitely lost, so NACK them without waiting for the normal poll delay.
+    pub fn note_heartbeat(
+        &mut self,
+        last_frame_id: u32,
+        now_ms: u64,
+    ) -> Result<Vec<ReassemblyEvent>, VideoError> {
+        let mut events = Vec::new();
+        if let Some(next) = self.next {
+            if next <= last_frame_id {
+                if let Some(assembly) = self.frames.get_mut(&next) {
+                    if !assembly.complete()
+                        && assembly.last_nack_ms.is_none_or(|last| {
+                            now_ms.saturating_sub(last) >= HEARTBEAT_NACK_DEDUPE_MS
+                        })
+                    {
+                        assembly.last_nack_ms = Some(now_ms);
+                        events.push(ReassemblyEvent::Nack(Nack {
+                            frame_id: next,
+                            indices: assembly.missing(),
+                        }));
+                    }
+                }
+            }
+        }
+        self.try_deliver(&mut events);
+        Ok(events)
     }
 
     fn try_deliver(&mut self, events: &mut Vec<ReassemblyEvent>) {

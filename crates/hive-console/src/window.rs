@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use hive_input::{CaptureMode, CaptureRect, HostHotkey, HostInputCapture, HostInputEvent};
-use hive_media::session::DisplaySession;
 use hive_protocol::input::InputEvent;
 use hive_protocol::sink::{SinkSelection, SinkStatus};
 use hive_protocol::video::VideoProfile;
@@ -37,6 +36,7 @@ use crate::backend::{
     spawn_backend, CommandSender, ConnectRequest, ConsoleCommand, ConsoleEvent, EventReceiver,
     GroupInfo, SessionInfo,
 };
+use crate::render::{RenderWorker, VideoHub, VideoMetrics};
 
 const WINDOW_CLASS: windows::core::PCWSTR = w!("HiveControlConsole");
 const TILE_CLASS: windows::core::PCWSTR = w!("HiveControlVideoTile");
@@ -89,17 +89,8 @@ struct Tile {
     info: SessionInfo,
     hwnd: HWND,
     status_hwnd: HWND,
-    decoder: Option<DisplaySession>,
-}
-
-#[derive(Default)]
-struct TileVideoStats {
-    window_start: Option<Instant>,
-    frames: u32,
-    bytes: u64,
-    fps: u32,
-    kbps: u32,
-    latency_ms: Option<u64>,
+    renderer: Option<RenderWorker>,
+    metrics: Arc<Mutex<VideoMetrics>>,
 }
 
 pub struct ConsoleState {
@@ -107,6 +98,7 @@ pub struct ConsoleState {
     backend: CommandSender,
     backend_events: EventReceiver,
     backend_thread: Option<std::thread::JoinHandle<()>>,
+    video: Arc<VideoHub>,
     input: HostInputCapture,
     primary_rect: CaptureRect,
     tiles: BTreeMap<SessionId, Tile>,
@@ -119,7 +111,7 @@ pub struct ConsoleState {
     zoomed: Option<SessionId>,
     last_error: Option<String>,
     sink_status: HashMap<SessionId, SinkStatus>,
-    video_stats: HashMap<SessionId, TileVideoStats>,
+    last_stats_refresh: Instant,
     groups: Vec<GroupInfo>,
     current_group: Option<GroupId>,
     alignment_pending: bool,
@@ -189,6 +181,7 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         backend: backend.commands,
         backend_events: backend.events,
         backend_thread: Some(backend.thread),
+        video: backend.video,
         input,
         primary_rect,
         tiles: BTreeMap::new(),
@@ -201,7 +194,7 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         zoomed: None,
         last_error: None,
         sink_status: HashMap::new(),
-        video_stats: HashMap::new(),
+        last_stats_refresh: Instant::now(),
         groups: Vec::new(),
         current_group: None,
         alignment_pending: false,
@@ -426,7 +419,6 @@ impl ConsoleState {
                 }
                 ConsoleEvent::SessionUpdated(info) => self.update_session(info),
                 ConsoleEvent::SessionDisconnected(session) => self.remove_session(session),
-                ConsoleEvent::VideoFrame { session, frame } => self.draw_frame(session, frame),
                 ConsoleEvent::Policy {
                     layout,
                     mode,
@@ -567,10 +559,10 @@ impl ConsoleState {
                 info,
                 hwnd,
                 status_hwnd,
-                decoder: None,
+                renderer: None,
+                metrics: Arc::new(Mutex::new(VideoMetrics::default())),
             },
         );
-        self.video_stats.insert(session, TileVideoStats::default());
         if self.focused.is_none() {
             self.focused = Some(self.tiles.keys().next().copied().unwrap());
         }
@@ -589,8 +581,9 @@ impl ConsoleState {
             self.layout = layout;
             let _ = self.backend.send(ConsoleCommand::SetLayout(layout));
         }
-        self.refresh_tile_status(session);
         self.layout_tiles();
+        self.start_tile_renderer(session);
+        self.refresh_tile_status(session);
         self.update_title();
     }
 
@@ -603,29 +596,83 @@ impl ConsoleState {
         let changed = tile.info.width != info.width
             || tile.info.height != info.height
             || tile.info.fps != info.fps;
-        if changed {
-            tile.decoder = None;
-        }
         tile.info = info;
+        if changed {
+            // Profile/resolution changes rebuild the encoder and decoder.
+            // Recreate the renderer so the swap chain and decoder always match
+            // the newly negotiated stream size.
+            tile.renderer = None;
+        }
         self.refresh_tile_status(session);
         self.layout_tiles();
+        if changed {
+            self.start_tile_renderer(session);
+        }
+    }
+
+    fn start_tile_renderer(&mut self, session: SessionId) {
+        let Some(tile) = self.tiles.get(&session) else {
+            return;
+        };
+        if tile.renderer.is_some() {
+            return;
+        }
+        let hwnd = tile.hwnd;
+        let width = tile.info.width;
+        let height = tile.info.height;
+        let fps = tile.info.fps;
+        let label = tile.info.label.clone();
+        let metrics = Arc::clone(&tile.metrics);
+        let client = client_size(hwnd);
+        let video = self.video.session(session);
+        match RenderWorker::new(
+            hwnd,
+            client,
+            width,
+            height,
+            fps,
+            video,
+            self.backend.clone(),
+            session,
+            metrics,
+        ) {
+            Ok(worker) => {
+                if let Some(tile) = self.tiles.get_mut(&session) {
+                    tile.renderer = Some(worker);
+                }
+            }
+            Err(error) => {
+                self.last_error = Some(format!("create renderer for {label}: {error:#}"));
+                self.update_title();
+            }
+        }
     }
 
     fn refresh_tile_status(&self, session: SessionId) {
         let Some(tile) = self.tiles.get(&session) else {
             return;
         };
+        let metrics = tile.metrics.lock().unwrap().clone();
         let text = tile_status_text(
             &tile.info.label,
             self.sink_status.get(&session),
-            self.video_stats.get(&session),
+            Some(&metrics),
         );
         unsafe {
             let _ = SetWindowTextW(tile.status_hwnd, &HSTRING::from(text));
         }
     }
 
+    fn refresh_all_tile_stats(&mut self) {
+        let sessions: Vec<SessionId> = self.tiles.keys().copied().collect();
+        for session in sessions {
+            self.refresh_tile_status(session);
+        }
+        self.update_title();
+    }
+
     fn remove_session(&mut self, session: SessionId) {
+        self.video.close(session);
         if let Some(tile) = self.tiles.remove(&session) {
             let control_id = self
                 .by_control_id
@@ -634,7 +681,7 @@ impl ConsoleState {
             if let Some(id) = control_id {
                 self.by_control_id.remove(&id);
             }
-            drop(tile.decoder);
+            drop(tile.renderer);
             unsafe {
                 let _ = DestroyWindow(tile.status_hwnd);
                 let _ = DestroyWindow(tile.hwnd);
@@ -651,83 +698,10 @@ impl ConsoleState {
             let _ = self.backend.send(ConsoleCommand::SetLayout(Layout::One));
         }
         self.sink_status.remove(&session);
-        self.video_stats.remove(&session);
         self.layout_tiles();
         self.update_title();
     }
 
-    fn draw_frame(&mut self, session: SessionId, frame: hive_video::AssembledFrame) {
-        self.record_video_frame(session, frame.capture_us, frame.data.len() as u64);
-        let Some(tile) = self.tiles.get_mut(&session) else {
-            return;
-        };
-        if tile.decoder.is_none() {
-            let client = client_size(tile.hwnd);
-            match DisplaySession::new(
-                tile.hwnd,
-                client,
-                tile.info.width,
-                tile.info.height,
-                tile.info.fps,
-            ) {
-                Ok(decoder) => tile.decoder = Some(decoder),
-                Err(error) => {
-                    self.last_error =
-                        Some(format!("create decoder for {}: {error:#}", tile.info.label));
-                    self.update_title();
-                    return;
-                }
-            }
-        }
-        if let Some(decoder) = &mut tile.decoder {
-            if let Err(error) = decoder.decode_and_draw(&frame.data, frame.id) {
-                self.last_error = Some(format!("decode {}: {error:#}", tile.info.label));
-                self.update_title();
-            }
-        }
-    }
-
-    fn record_video_frame(&mut self, session: SessionId, capture_us: u64, bytes: u64) {
-        let now = Instant::now();
-        let mut refresh = false;
-        {
-            let stats = self.video_stats.entry(session).or_default();
-            let start = *stats.window_start.get_or_insert(now);
-            stats.frames = stats.frames.saturating_add(1);
-            stats.bytes = stats.bytes.saturating_add(bytes);
-            if capture_us > 1_000_000_000_000_000 {
-                let wall_us = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros()
-                    .min(u64::MAX as u128) as u64;
-                let age_us = wall_us.saturating_sub(capture_us);
-                // Only show a plausible LAN latency. Larger values mean the two
-                // machines' wall clocks are not synchronized enough to measure it.
-                if age_us <= 5_000_000 {
-                    stats.latency_ms = Some(age_us / 1_000);
-                }
-            }
-            let elapsed = now.saturating_duration_since(start);
-            if elapsed >= Duration::from_secs(1) {
-                let seconds = elapsed.as_secs_f64();
-                stats.fps = (f64::from(stats.frames) / seconds)
-                    .round()
-                    .clamp(0.0, f64::from(u32::MAX)) as u32;
-                stats.kbps = ((stats.bytes as f64 * 8.0 / 1_000.0) / seconds)
-                    .round()
-                    .clamp(0.0, f64::from(u32::MAX)) as u32;
-                stats.frames = 0;
-                stats.bytes = 0;
-                stats.window_start = Some(now);
-                refresh = true;
-            }
-        }
-        if refresh {
-            self.refresh_tile_status(session);
-            self.update_title();
-        }
-    }
     fn layout_tiles(&mut self) {
         let (width, height) = client_size(self.hwnd);
         let width = width.max(1) as i32;
@@ -1764,6 +1738,10 @@ unsafe extern "system" fn console_wndproc(
         }
         WM_TIMER if wparam.0 == TIMER_INPUT => {
             (*pointer).drain_input();
+            if (*pointer).last_stats_refresh.elapsed() >= Duration::from_secs(1) {
+                (*pointer).last_stats_refresh = Instant::now();
+                (*pointer).refresh_all_tile_stats();
+            }
             LRESULT(0)
         }
         WM_INPUT => {
@@ -1907,7 +1885,7 @@ unsafe extern "system" fn connect_dialog_wndproc(
 fn tile_status_text(
     label: &str,
     status: Option<&SinkStatus>,
-    stats: Option<&TileVideoStats>,
+    stats: Option<&VideoMetrics>,
 ) -> String {
     let Some(status) = status else {
         return label.to_owned();
@@ -2030,9 +2008,8 @@ fn move_child(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
 }
 
 fn resize_decoder(tile: &mut Tile) {
-    if let Some(decoder) = &mut tile.decoder {
-        let size = client_size(tile.hwnd);
-        let _ = decoder.resize(size);
+    if let Some(renderer) = &tile.renderer {
+        renderer.resize(client_size(tile.hwnd));
     }
 }
 
@@ -2130,7 +2107,7 @@ mod status_badge_tests {
         };
         assert!(tile_status_text("PC-03", Some(&missing), None).contains("未检测到 KM04"));
 
-        let stats = TileVideoStats {
+        let stats = VideoMetrics {
             fps: 30,
             kbps: 4_200,
             latency_ms: Some(18),

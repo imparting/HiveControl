@@ -3,6 +3,7 @@ use crate::{ProtocolError, NO_UDP_MAGIC};
 pub const U_VIDEO: u8 = 0x10;
 pub const U_HELLO: u8 = 0x11;
 pub const U_NACK: u8 = 0x13;
+pub const U_HEARTBEAT: u8 = 0x16;
 pub const U_SYNC: u8 = 0x1a;
 pub const U_SYNC_ACK: u8 = 0x1b;
 pub const UDP_HEADER_LEN: usize = 8;

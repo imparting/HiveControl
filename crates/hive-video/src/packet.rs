@@ -1,4 +1,4 @@
-use hive_protocol::udp::{encode_datagram, Datagram, U_NACK, U_VIDEO};
+use hive_protocol::udp::{encode_datagram, Datagram, U_HEARTBEAT, U_NACK, U_VIDEO};
 
 use crate::VideoError;
 
@@ -195,4 +195,17 @@ pub fn decode_nack_datagram(datagram: &Datagram) -> Result<Nack, VideoError> {
         })
         .collect();
     Ok(Nack { frame_id, indices })
+}
+
+pub fn encode_heartbeat_datagram(token: u32, last_frame_id: u32) -> Result<Vec<u8>, VideoError> {
+    if token == 0 {
+        return Err(VideoError::InvalidToken);
+    }
+    encode_datagram(&Datagram {
+        flags: 0,
+        token,
+        kind: U_HEARTBEAT,
+        payload: last_frame_id.to_le_bytes().to_vec(),
+    })
+    .map_err(|_| VideoError::InvalidPayload("could not encode UDP video heartbeat"))
 }

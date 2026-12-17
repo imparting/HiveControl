@@ -339,6 +339,15 @@ impl HostPool {
         Ok(())
     }
 
+    pub fn drain_keyframe_requests(&self) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter_map(|(session, handle)| {
+                handle.client.take_keyframe_request().then_some(*session)
+            })
+            .collect()
+    }
+
     pub fn drain_video(&mut self) -> Vec<(SessionId, AssembledFrame)> {
         let mut frames = Vec::new();
         for (session_id, handle) in &mut self.sessions {
@@ -417,6 +426,14 @@ impl HostPool {
         self.reapply_video_profile(session_id).await?;
         Ok(current)
     }
+    pub async fn request_keyframe(&mut self, session_id: SessionId) -> Result<(), PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.request_keyframe().await?)
+    }
+
     pub async fn set_sink(
         &mut self,
         session_id: SessionId,

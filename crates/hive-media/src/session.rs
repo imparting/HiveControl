@@ -385,6 +385,11 @@ pub struct DisplaySession {
     _com: ComGuard,
 }
 
+// SAFETY: DisplaySession is moved to one dedicated render thread immediately
+// after construction and never accessed from two threads at once. The D3D11
+// device is multithread-protected and the COM objects were created in an MTA.
+unsafe impl Send for DisplaySession {}
+
 impl DisplaySession {
     pub fn new(
         hwnd: HWND,
@@ -393,9 +398,15 @@ impl DisplaySession {
         height: u32,
         fps: u32,
     ) -> Result<Self> {
+        let renderer = Renderer::new(hwnd, client_size, false).context("create D3D11 renderer")?;
+        Self::from_renderer(renderer, width, height, fps)
+    }
+
+    /// Finishes construction on the thread that will own the decoder. The
+    /// swap chain (`Renderer`) must first be created on the HWND owner thread.
+    pub fn from_renderer(renderer: Renderer, width: u32, height: u32, fps: u32) -> Result<Self> {
         let com = ComGuard::init();
         let mf = MfGuard::startup().context("start Media Foundation")?;
-        let renderer = Renderer::new(hwnd, client_size, false).context("create D3D11 renderer")?;
         let decoder = Decoder::new(&renderer.device, false, width, height, fps)
             .context("create hardware H.264 decoder")?;
         Ok(Self {
@@ -427,6 +438,11 @@ impl DisplaySession {
         };
         self.renderer.draw(&decoded, (self.width, self.height))?;
         Ok(true)
+    }
+
+    /// Drops reference pictures queued in the decoder after a gap.
+    pub fn flush(&mut self) {
+        self.decoder.flush();
     }
 }
 

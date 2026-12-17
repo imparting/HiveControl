@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,7 @@ pub struct AgentClient {
     udp_token: u32,
     udp_sequence: u32,
     sync_waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
+    keyframe_requested: Arc<AtomicBool>,
     video_rx: mpsc::UnboundedReceiver<AssembledFrame>,
     udp_task: JoinHandle<()>,
 }
@@ -187,12 +188,14 @@ impl AgentClient {
         let (video_tx, video_rx) = mpsc::unbounded_channel();
         let sync_waiters = Arc::new(Mutex::new(HashMap::new()));
         let last_frame_id = Arc::new(AtomicU32::new(0));
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
         let udp_task = tokio::spawn(run_udp_receiver(
             udp.clone(),
             udp_token,
             video_tx,
             sync_waiters.clone(),
             last_frame_id,
+            keyframe_requested.clone(),
         ));
 
         Ok(Self {
@@ -206,6 +209,7 @@ impl AgentClient {
             udp_token,
             udp_sequence: 1,
             sync_waiters,
+            keyframe_requested,
             video_rx,
             udp_task,
         })
@@ -267,6 +271,13 @@ impl AgentClient {
     pub fn try_recv_video(&mut self) -> Option<AssembledFrame> {
         self.video_rx.try_recv().ok()
     }
+
+    /// The UDP reassembler abandoned an unrecoverable frame and needs a fresh
+    /// reference picture. The Host backend turns this into a reliable TCP
+    /// keyframe request on its next tick.
+    pub fn take_keyframe_request(&self) -> bool {
+        self.keyframe_requested.swap(false, Ordering::AcqRel)
+    }
     pub async fn recv_video(&mut self) -> Result<AssembledFrame, ClientError> {
         self.video_rx.recv().await.ok_or(ClientError::VideoClosed)
     }
@@ -326,6 +337,33 @@ impl AgentClient {
                     negotiated,
                     ..
                 } if lease_epoch == self.lease_epoch.0 => return Ok(negotiated),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    pub async fn request_keyframe(&mut self) -> Result<(), ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::RequestKeyframe {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = receive_control(&mut self.stream).await?;
+            match response.message {
+                ControlMessage::KeyframeRequested { lease_epoch }
+                    if lease_epoch == self.lease_epoch.0 =>
+                {
+                    self.keyframe_requested.store(false, Ordering::Release);
+                    return Ok(());
+                }
                 ControlMessage::Error { code, message } => {
                     return Err(ClientError::Server { code, message });
                 }
@@ -623,10 +661,11 @@ async fn run_udp_receiver(
     frames: mpsc::UnboundedSender<AssembledFrame>,
     waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
     last_frame_id: Arc<AtomicU32>,
+    keyframe_requested: Arc<AtomicBool>,
 ) {
     let mut video = VideoReceiver::new(token);
     let mut buffer = [0u8; 2048];
-    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let mut tick = tokio::time::interval(Duration::from_millis(2));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _ = send_udp_hello(&socket, token, 0).await;
     let mut last_hello = Instant::now();
@@ -655,6 +694,7 @@ async fn run_udp_receiver(
                         &socket,
                         &frames,
                         &last_frame_id,
+                        &keyframe_requested,
                     )
                     .await;
                 }
@@ -667,10 +707,19 @@ async fn run_udp_receiver(
                         &socket,
                         &frames,
                         &last_frame_id,
+                        &keyframe_requested,
                     )
                     .await;
                 }
-                if last_hello.elapsed() >= Duration::from_millis(500) {
+                // Like uulan: retry quickly until video starts, then keep the
+                // UDP endpoint warm at 1 Hz. The Agent deduplicates repeated
+                // endpoint announcements so this never forces extra keyframes.
+                let hello_every = if last_frame_id.load(Ordering::Relaxed) == 0 {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if last_hello.elapsed() >= hello_every {
                     last_hello = Instant::now();
                     let last = last_frame_id.load(Ordering::Relaxed);
                     let _ = send_udp_hello(&socket, token, last).await;
@@ -686,6 +735,7 @@ async fn dispatch_video_events(
     socket: &UdpSocket,
     frames: &mpsc::UnboundedSender<AssembledFrame>,
     last_frame_id: &AtomicU32,
+    keyframe_requested: &AtomicBool,
 ) {
     for event in events {
         match event {
@@ -697,6 +747,9 @@ async fn dispatch_video_events(
                 if let Ok(packet) = encode_nack_datagram(token, &nack) {
                     let _ = socket.send(&packet).await;
                 }
+            }
+            ReassemblyEvent::NeedKeyframe => {
+                keyframe_requested.store(true, Ordering::Release);
             }
         }
     }

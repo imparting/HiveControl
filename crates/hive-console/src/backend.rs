@@ -7,7 +7,8 @@ use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
 use hive_transport::client::ClientError;
 use hive_transport::host::{HostPool, PoolError};
-use hive_video::AssembledFrame;
+
+use crate::render::VideoHub;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -53,6 +54,7 @@ pub enum ConsoleCommand {
         selection: SinkSelection,
     },
     SetVideoProfile(Option<VideoProfile>),
+    RequestKeyframe(SessionId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,10 +79,6 @@ pub enum ConsoleEvent {
     SessionConnected(SessionInfo),
     SessionUpdated(SessionInfo),
     SessionDisconnected(SessionId),
-    VideoFrame {
-        session: SessionId,
-        frame: AssembledFrame,
-    },
     Policy {
         layout: Layout,
         mode: InputMode,
@@ -110,6 +108,7 @@ pub enum ConsoleEvent {
 pub struct BackendHandle {
     pub commands: CommandSender,
     pub events: EventReceiver,
+    pub video: std::sync::Arc<VideoHub>,
     pub thread: std::thread::JoinHandle<()>,
 }
 
@@ -117,6 +116,8 @@ pub fn spawn_backend(notify: impl Fn() + Send + Sync + 'static) -> BackendHandle
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
     let notify = std::sync::Arc::new(notify);
+    let video = std::sync::Arc::new(VideoHub::default());
+    let backend_video = std::sync::Arc::clone(&video);
     let thread = std::thread::Builder::new()
         .name("hive-host-backend".into())
         .spawn(move || {
@@ -133,12 +134,13 @@ pub fn spawn_backend(notify: impl Fn() + Send + Sync + 'static) -> BackendHandle
                     return;
                 }
             };
-            runtime.block_on(run_backend(command_rx, event_tx, notify));
+            runtime.block_on(run_backend(command_rx, event_tx, notify, backend_video));
         })
         .expect("spawn HiveControl backend thread");
     BackendHandle {
         commands,
         events,
+        video,
         thread,
     }
 }
@@ -174,6 +176,7 @@ async fn run_backend(
     mut commands: mpsc::UnboundedReceiver<ConsoleCommand>,
     events: mpsc::UnboundedSender<ConsoleEvent>,
     notify: std::sync::Arc<dyn Fn() + Send + Sync>,
+    video: std::sync::Arc<VideoHub>,
 ) {
     let mut pool = HostPool::new().with_machine_role(std::sync::Arc::new(
         hive_service::role::WindowsMachineRoleLock::new(),
@@ -203,6 +206,7 @@ async fn run_backend(
                 }
                 handle_command(
                     &mut pool,
+                    &video,
                     command,
                     &mut pending_alignment,
                     &events,
@@ -211,8 +215,14 @@ async fn run_backend(
                 .await;
             }
             _ = tick.tick() => {
+                // Bypass the UI event queue: frames go straight to each tile's
+                // bounded queue and high-priority render thread, matching uulan
+                // and preventing stale-frame buildup behind window messages.
                 for (session, frame) in pool.drain_video() {
-                    send_event(&events, &notify, ConsoleEvent::VideoFrame { session, frame });
+                    video.push(session, frame);
+                }
+                for session in pool.drain_keyframe_requests() {
+                    let _ = pool.request_keyframe(session).await;
                 }
                 if last_clipboard_poll.elapsed() >= std::time::Duration::from_millis(200) {
                     last_clipboard_poll = std::time::Instant::now();
@@ -228,6 +238,7 @@ async fn run_backend(
                                 ConsoleEvent::SinkStatus { session, status },
                             ),
                             Err(error) if session_failure_disconnects(&error) => {
+                                video.close(session);
                                 let _ = pool.disconnect(session).await;
                                 send_event(
                                     &events,
@@ -265,6 +276,7 @@ fn session_failure_disconnects(error: &PoolError) -> bool {
 }
 async fn handle_command(
     pool: &mut HostPool,
+    video: &VideoHub,
     command: ConsoleCommand,
     pending_alignment: &mut Option<PendingAlignment>,
     events: &mpsc::UnboundedSender<ConsoleEvent>,
@@ -279,6 +291,7 @@ async fn handle_command(
         }
         ConsoleCommand::Disconnect(session) => match pool.disconnect(session).await {
             Ok(()) => {
+                video.close(session);
                 send_event(events, notify, ConsoleEvent::SessionDisconnected(session));
                 emit_policy(pool, events, notify);
                 emit_groups(pool, events, notify);
@@ -379,6 +392,12 @@ async fn handle_command(
                 Err(error) => send_event(events, notify, ConsoleEvent::Error(error.to_string())),
             }
         }
+        ConsoleCommand::RequestKeyframe(session) => {
+            // Backlog recovery is best effort: the next control command will
+            // report a disconnected session, so do not spam the UI if this one
+            // races with teardown.
+            let _ = pool.request_keyframe(session).await;
+        }
         ConsoleCommand::AlignDisplays => {
             if pending_alignment.is_some() {
                 send_event(
@@ -439,7 +458,11 @@ async fn handle_command(
         ConsoleCommand::RollbackAlignment => {
             rollback_alignment(pool, pending_alignment, events, notify).await;
         }
-        ConsoleCommand::Shutdown => {}
+        ConsoleCommand::Shutdown => {
+            for session in pool.session_ids() {
+                video.close(session);
+            }
+        }
     }
 }
 

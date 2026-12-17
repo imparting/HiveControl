@@ -50,6 +50,24 @@ fn parses_connect_probe_target_and_password() {
         CliCommand::ConnectProbe {
             address: "127.0.0.1:47810".into(),
             password: "secret".into(),
+            frames: 1,
+        }
+    );
+    assert_eq!(
+        parse_args(&args(&[
+            "connect-probe",
+            "--address",
+            "127.0.0.1:47810",
+            "--password",
+            "secret",
+            "--frames",
+            "180",
+        ]))
+        .unwrap(),
+        CliCommand::ConnectProbe {
+            address: "127.0.0.1:47810".into(),
+            password: "secret".into(),
+            frames: 180,
         }
     );
 }

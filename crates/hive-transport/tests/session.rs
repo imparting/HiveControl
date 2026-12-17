@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +9,9 @@ use hive_protocol::HostId;
 use hive_session::lease::{MachineRoleError, MachineRoleLock, RoleGuard};
 use hive_sinks::{InputSink, ManagedSink, RecordingSink, SinkControl, SinkKind, SinkSelection};
 use hive_transport::client::{AgentClient, ClientError};
-use hive_transport::server::{serve_agent, AgentConfig, ClipboardAccess, DisplayControl};
+use hive_transport::server::{
+    serve_agent, AgentConfig, AgentVideoSource, ClipboardAccess, DisplayControl,
+};
 use hive_transport::TransportError;
 use hive_video::EncodedVideoFrame;
 use tokio::net::TcpListener;
@@ -645,5 +647,99 @@ async fn agent_holds_the_machine_role_only_while_controlled() {
         !agent_active.load(Ordering::SeqCst),
         "Agent machine role was not released after disconnect"
     );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_udp_hello_does_not_force_periodic_keyframes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (video_tx, _) = tokio::sync::broadcast::channel(8);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_for_callback = requests.clone();
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x9911),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        display: display(1920, 1080),
+        video_source: Some(AgentVideoSource::with_callbacks(
+            video_tx,
+            Arc::new(move || {
+                requests_for_callback.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(|_| {}),
+        )),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = tokio::spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    let client = AgentClient::connect(address, "secret").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while requests.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first UDP endpoint registration must request a keyframe");
+    // The client keeps its UDP endpoint alive with repeated U_HELLO packets.
+    // They must not be mistaken for new viewers and must not force keyframes.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "repeated U_HELLO from the same endpoint caused {} keyframe requests",
+        requests.load(Ordering::SeqCst)
+    );
+    drop(client);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewer_can_request_one_immediate_keyframe() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (video_tx, _) = tokio::sync::broadcast::channel(8);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_for_callback = requests.clone();
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x9912),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        display: display(1920, 1080),
+        video_source: Some(AgentVideoSource::with_callbacks(
+            video_tx,
+            Arc::new(move || {
+                requests_for_callback.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(|_| {}),
+        )),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = tokio::spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    let mut client = AgentClient::connect(address, "secret").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while requests.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial endpoint registration must request a keyframe");
+    let before = requests.load(Ordering::SeqCst);
+    client.request_keyframe().await.unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), before + 1);
+    drop(client);
     server.abort();
 }

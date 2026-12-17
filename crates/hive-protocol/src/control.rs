@@ -54,6 +54,12 @@ pub enum ControlMessage {
         profile: VideoProfile,
         negotiated: NegotiatedVideo,
     },
+    RequestKeyframe {
+        lease_epoch: u64,
+    },
+    KeyframeRequested {
+        lease_epoch: u64,
+    },
     SetSink {
         lease_epoch: u64,
         selection: SinkSelection,

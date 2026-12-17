@@ -26,8 +26,10 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   profiles, routes input through a safety gate, waits for release
   acknowledgements and provides deterministic synchronisation barriers.
 - Video packetisation matching uulan's 8-byte UDP header, fragmentation,
-  ordered reassembly, keyframe start, NACK generation, retransmit history and a
-  continuous Host-side UDP receiver.
+  ordered reassembly, fast frame-end-heartbeat NACKs, retransmit history and a
+  continuous Host-side UDP receiver. The Agent paces at uulan's 750 Mbit/s
+  default while keeping NACK retransmits ahead of queued video, and repeated
+  viewer heartbeats no longer trigger periodic keyframes.
 - LAN discovery request/reply with TCP/media ports, primary display metadata,
   Agent-enabled state and a live Sink status snapshot (selection, hardware
   presence, fallback/fault flags and aggregated error count).
@@ -64,6 +66,10 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   confirmation, display alignment/rollback, per-device/group targets, clipboard
   sync and per-tile Sink/stream badges (selection, fallback, fault,
   possible-interception errors, FPS/bitrate and clock-synchronised latency).
+  Each tile decodes on a dedicated high-priority render thread. Video bypasses
+  the window event queue, stays in a small bounded queue, and uses uulan-style
+  catch-up: stale frames are dropped, the decoder is flushed, and a fresh
+  keyframe is requested instead of letting latency accumulate.
 - UTF-8 clipboard text bridging, display resolution alignment with automatic
   rollback, atomic Agent configuration replacement, role-aware logging and a
   Windows NSIS installer.
@@ -117,11 +123,14 @@ cargo run -q -p hivecontrol -- media-probe
 cargo run -q -p hivecontrol -- ui
 cargo run -q -p hivecontrol -- agent --listen 127.0.0.1:47810 --password secret
 cargo run -q -p hivecontrol -- connect-probe --address 127.0.0.1:47810 --password secret
+cargo run -q -p hivecontrol -- connect-probe --address 127.0.0.1:47810 --password secret --frames 180
 ```
 
 `self-test` exercises the Host/Agent loopback path, ordered input, release
 confirmation and fragmented UDP video transport. `connect-probe` connects to a
-real Agent and prints the first decoded-sized video frame metadata. The release
+real Agent and prints the first video frame metadata; `--frames N` runs a
+single-window sustained measurement with FPS, keyframe count, bitrate and
+capture-to-receive latency percentiles. The release
 installer is built with:
 
 ```powershell

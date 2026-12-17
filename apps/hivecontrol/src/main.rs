@@ -174,10 +174,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 password,
             }))?;
         }
-        CliCommand::ConnectProbe { address, password } => {
+        CliCommand::ConnectProbe {
+            address,
+            password,
+            frames,
+        } => {
             runtime()?.block_on(run_connect_probe(
                 normalize_agent_address(&address),
                 password,
+                frames,
             ))?;
         }
         CliCommand::SelfTest => {
@@ -212,24 +217,87 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_connect_probe(address: String, password: String) -> anyhow::Result<()> {
+async fn run_connect_probe(address: String, password: String, frames: u32) -> anyhow::Result<()> {
     let mut client = AgentClient::connect(address.as_str(), &password)
         .await
         .with_context(|| format!("connect to {address}"))?;
     client
-        .set_video_profile(VideoProfile::grid9())
+        .set_video_profile(VideoProfile::solo())
         .await
-        .context("request grid video profile")?;
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv_video())
-        .await
-        .context("timed out waiting for the first real video frame")?
-        .context("video stream ended before the first frame")?;
+        .context("request single-window video profile")?;
+    let total_bytes = std::cell::Cell::new(0u64);
+    let keyframes = std::cell::Cell::new(0u32);
+    let mut first: Option<hive_video::AssembledFrame> = None;
+    let mut first_at: Option<std::time::Instant> = None;
+    let mut last_at = std::time::Instant::now();
+    let mut capture_ms = Vec::with_capacity(frames as usize);
+    let mut seen = 0u32;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(5 + u64::from(frames) / 30);
+    while seen < frames {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, client.recv_video())
+            .await
+            .context("timed out waiting for real video frames")?
+            .context("video stream ended before the probe finished")?;
+        seen += 1;
+        let now = std::time::Instant::now();
+        first_at.get_or_insert(now);
+        last_at = now;
+        total_bytes.set(total_bytes.get().saturating_add(frame.data.len() as u64));
+        if frame.key {
+            keyframes.set(keyframes.get() + 1);
+        }
+        if frame.capture_us > 1_000_000_000_000_000 {
+            let wall_us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let age_us = wall_us.saturating_sub(frame.capture_us);
+            if age_us <= 5_000_000 {
+                capture_ms.push(age_us / 1_000);
+            }
+        }
+        if first.is_none() && frames == 1 {
+            first = Some(frame);
+        }
+    }
+    if frames == 1 {
+        let frame = first.expect("single probe frame");
+        println!(
+            "connect probe: frame_id={} key={} bytes={} capture_us={}",
+            frame.id,
+            frame.key,
+            frame.data.len(),
+            frame.capture_us
+        );
+        return Ok(());
+    }
+    capture_ms.sort_unstable();
+    let percentile = |p: usize| -> u64 {
+        if capture_ms.is_empty() {
+            0
+        } else {
+            capture_ms[(capture_ms.len() - 1) * p / 100]
+        }
+    };
+    let elapsed = first_at
+        .map(|start| last_at.saturating_duration_since(start).as_secs_f64())
+        .unwrap_or_default()
+        .max(0.001);
+    let fps = f64::from(frames.saturating_sub(1)) / elapsed;
+    let kbps = total_bytes.get() as f64 * 8.0 / 1_000.0 / elapsed;
     println!(
-        "connect probe: frame_id={} key={} bytes={} capture_us={}",
-        frame.id,
-        frame.key,
-        frame.data.len(),
-        frame.capture_us
+        "connect probe: frames={} fps={:.1} keyframes={} kbps={:.0} bytes_avg={} capture_ms_p50={} capture_ms_p95={} samples={}",
+        frames,
+        fps,
+        keyframes.get(),
+        kbps,
+        total_bytes.get() / u64::from(frames),
+        percentile(50),
+        percentile(95),
+        capture_ms.len(),
     );
     Ok(())
 }
@@ -674,7 +742,7 @@ fn print_help() {
     println!("  hivecontrol ui");
     println!("  hivecontrol media-probe");
     println!("  hivecontrol control --address ADDRESS --password PASSWORD");
-    println!("  hivecontrol connect-probe --address ADDRESS --password PASSWORD");
+    println!("  hivecontrol connect-probe --address ADDRESS --password PASSWORD [--frames N]");
     println!("  hivecontrol service");
     println!("  hivecontrol session-worker --config FILE");
     println!("  hivecontrol apply-agent-config --request FILE");

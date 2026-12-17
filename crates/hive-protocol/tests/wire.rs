@@ -145,6 +145,16 @@ fn control_messages_round_trip_with_version_and_request_id() {
     let decoded_frame = decode_frame(&encode_frame(&frame).unwrap()).unwrap();
     let decoded = decode_control(&decoded_frame.payload).unwrap();
     assert_eq!(decoded, envelope);
+
+    let request = ControlEnvelope {
+        version: 1,
+        request_id: 43,
+        message: ControlMessage::RequestKeyframe { lease_epoch: 7 },
+    };
+    assert_eq!(
+        decode_control(&encode_control(&request).unwrap()).unwrap(),
+        request
+    );
 }
 
 #[test]

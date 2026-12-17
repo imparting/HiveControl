@@ -229,3 +229,46 @@ fn whole_frame_nack_and_history_expiry_are_explicit() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn frame_end_heartbeat_nacks_a_lost_tail_fragment_immediately() {
+    let data = payload(4200);
+    let datagrams = fragment_frame(7, 11, true, false, 0, &data).unwrap();
+    let heartbeat =
+        decode_datagram(&hive_video::encode_heartbeat_datagram(7, 11).unwrap()).unwrap();
+    let mut receiver = hive_video::VideoReceiver::new(7);
+    for datagram in datagrams.iter().take(datagrams.len() - 1) {
+        let datagram = decode_datagram(datagram).unwrap();
+        assert!(receiver.receive(&datagram, 0).unwrap().is_empty());
+    }
+    let events = receiver.receive(&heartbeat, 5).unwrap();
+    assert_eq!(
+        events,
+        vec![ReassemblyEvent::Nack(hive_video::Nack {
+            frame_id: 11,
+            indices: vec![(datagrams.len() - 1) as u16],
+        })]
+    );
+}
+
+#[test]
+fn stalled_frame_requests_a_fresh_keyframe_instead_of_freezing() {
+    let data = payload(2800);
+    let datagrams = fragment_frame(3, 20, true, false, 0, &data).unwrap();
+    let mut receiver = hive_video::VideoReceiver::new(3);
+    for datagram in datagrams.iter().take(2) {
+        let datagram = decode_datagram(datagram).unwrap();
+        assert!(receiver.receive(&datagram, 10).unwrap().is_empty());
+    }
+    let events = receiver.poll(200).unwrap();
+    assert_eq!(events, vec![ReassemblyEvent::NeedKeyframe]);
+
+    let key = fragment_frame(3, 21, true, false, 0, b"fresh key").unwrap();
+    let events = receiver
+        .receive(&decode_datagram(&key[0]).unwrap(), 210)
+        .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [ReassemblyEvent::Frame(frame)] if frame.id == 21 && frame.data == b"fresh key"
+    ));
+}

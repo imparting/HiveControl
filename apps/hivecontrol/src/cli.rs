@@ -5,12 +5,26 @@ pub enum CliCommand {
     SelfTest,
     Ui,
     MediaProbe,
-    ConnectProbe { address: String, password: String },
-    Control { address: String, password: String },
+    ConnectProbe {
+        address: String,
+        password: String,
+        frames: u32,
+    },
+    Control {
+        address: String,
+        password: String,
+    },
     Service,
-    SessionWorker { config: String },
-    ApplyAgentConfig { request: String },
-    Agent { listen: String, password: String },
+    SessionWorker {
+        config: String,
+    },
+    ApplyAgentConfig {
+        request: String,
+    },
+    Agent {
+        listen: String,
+        password: String,
+    },
     Help,
 }
 
@@ -87,10 +101,13 @@ fn parse_apply_agent_config(args: &[String]) -> Result<CliCommand, CliError> {
 fn parse_connect_probe(args: &[String], control: bool) -> Result<CliCommand, CliError> {
     let mut address = None;
     let mut password = None;
+    let mut frames = 1u32;
     let mut index = 0;
     while index < args.len() {
         let option = &args[index];
-        if !matches!(option.as_str(), "--address" | "--password") {
+        let allowed = matches!(option.as_str(), "--address" | "--password")
+            || (!control && option == "--frames");
+        if !allowed {
             return Err(CliError::UnknownOption(option.clone()));
         }
         let value = args
@@ -100,6 +117,13 @@ fn parse_connect_probe(args: &[String], control: bool) -> Result<CliCommand, Cli
         match option.as_str() {
             "--address" => address = Some(value),
             "--password" => password = Some(value),
+            "--frames" => {
+                frames = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|count| *count > 0)
+                    .ok_or_else(|| CliError::MissingValue("--frames".into()))?;
+            }
             _ => unreachable!(),
         }
         index += 2;
@@ -109,7 +133,11 @@ fn parse_connect_probe(args: &[String], control: bool) -> Result<CliCommand, Cli
     Ok(if control {
         CliCommand::Control { address, password }
     } else {
-        CliCommand::ConnectProbe { address, password }
+        CliCommand::ConnectProbe {
+            address,
+            password,
+            frames,
+        }
     })
 }
 fn parse_agent(args: &[String]) -> Result<CliCommand, CliError> {

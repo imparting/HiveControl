@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,9 @@ use hive_protocol::video::{negotiate, DisplayMode, VideoProfile};
 use hive_protocol::{HostId, LeaseEpoch, BYE_REPLACED, PROTOCOL_VERSION, T_BYE, T_HIVE};
 use hive_session::lease::{ClaimDecision, ConfirmOutcome, Coordinator, MachineRoleLock, RoleGuard};
 use hive_sinks::{InputSink, SinkControl};
-use hive_video::{decode_nack_datagram, EncodedVideoFrame, Nack, VideoSender};
+use hive_video::{
+    decode_nack_datagram, encode_heartbeat_datagram, EncodedVideoFrame, Nack, VideoSender,
+};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
@@ -774,10 +777,20 @@ async fn run_active_connection(
         udp_token,
         media,
     } = context;
+    let keyframe_callback = config
+        .video_source
+        .as_ref()
+        .map(|source| source.request_keyframe.clone());
     let (video_task, video_commands) = if let Some(source) = &config.video_source {
         let frames = source.frames.subscribe();
         let (commands, receiver) = mpsc::channel(32);
-        let task = tokio::spawn(run_video_sender(frames, receiver, media, udp_token));
+        let task = tokio::spawn(run_video_sender(
+            frames,
+            receiver,
+            media,
+            udp_token,
+            keyframe_callback.clone(),
+        ));
         (Some(task), Some(commands))
     } else {
         (None, None)
@@ -790,6 +803,10 @@ async fn run_active_connection(
         .map(|source| source.request_keyframe.clone());
     let command_sink = config.sink.clone();
     let command_task = tokio::spawn(async move {
+        // U_HELLO is both the endpoint announcement and a keepalive. Only the first
+        // announcement (or an actual endpoint move) starts a new stream; repeated
+        // hello packets from the same viewer must not request keyframes.
+        let mut video_endpoint: Option<SocketAddr> = None;
         while let Some(command) = peer_rx.recv().await {
             match command {
                 PeerCommand::PrepareTakeover(reply) => {
@@ -797,6 +814,10 @@ async fn run_active_connection(
                     let _ = reply.send(safe);
                 }
                 PeerCommand::UdpHello(address) => {
+                    if video_endpoint == Some(address) {
+                        continue;
+                    }
+                    video_endpoint = Some(address);
                     if let Some(request_keyframe) = &request_keyframe {
                         request_keyframe();
                     }
@@ -873,44 +894,216 @@ fn take_pending_display(state: &Mutex<DisplayRollback>) -> Option<DisplayMode> {
     state.previous.take()
 }
 
-const VIDEO_PACE_KBPS: u64 = 200_000;
+// UULAN's default pacing ceiling. A 1080p/4K single-window stream fits well
+// below this, while large keyframes are still paced to avoid overflowing LAN
+// switch and Wi-Fi queues. The sender loop remains live between packets, so
+// NACK retransmits and keyframe requests are no longer blocked behind a frame.
+const VIDEO_PACE_KBPS: u64 = 750_000;
+/// Permit at most this much wire time ahead of the clock before yielding back
+/// to the async loop. At 750 Mbit/s this is about 187 KB per burst, a little
+/// larger than one 4K preview frame and far below a typical socket buffer.
+const VIDEO_BURST_US: u64 = 2_000;
+const VIDEO_QUEUE_PACKETS: usize = 8_192;
+
+struct PacedVideo {
+    high: VecDeque<Vec<u8>>,
+    video: VecDeque<(Vec<u8>, Option<u32>)>,
+    next_send: tokio::time::Instant,
+}
+
+impl PacedVideo {
+    fn new() -> Self {
+        Self {
+            high: VecDeque::new(),
+            video: VecDeque::new(),
+            next_send: tokio::time::Instant::now(),
+        }
+    }
+
+    fn clear_video(&mut self) {
+        self.video.clear();
+    }
+
+    /// Returns false if the backlog forced the incoming prediction frame to
+    /// be dropped; the caller must then wait for a fresh keyframe.
+    fn push_frame(&mut self, packets: Vec<Vec<u8>>, frame_id: u32, key: bool) -> bool {
+        if packets.len() > VIDEO_QUEUE_PACKETS {
+            self.video.clear();
+            return false;
+        }
+        if self.video.len().saturating_add(packets.len()) > VIDEO_QUEUE_PACKETS {
+            // This only happens if the writer is far behind the capture. A
+            // partial tail is undecodable, so clear it. A keyframe can restart
+            // immediately; a prediction frame must be dropped.
+            self.video.clear();
+            if !key {
+                return false;
+            }
+        }
+        let last = packets.len().saturating_sub(1);
+        for (index, packet) in packets.into_iter().enumerate() {
+            self.video
+                .push_back((packet, (index == last).then_some(frame_id)));
+        }
+        true
+    }
+
+    fn push_retransmit(&mut self, packets: Vec<Vec<u8>>) {
+        if self.high.len().saturating_add(packets.len()) <= VIDEO_QUEUE_PACKETS {
+            self.high.extend(packets);
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        !self.high.is_empty() || !self.video.is_empty()
+    }
+
+    fn next_due(&self) -> Option<tokio::time::Instant> {
+        self.has_work().then_some(self.next_send)
+    }
+
+    /// Sends everything within the small burst window, prioritising repairs
+    /// ahead of new video. Returns the last frame that was fully transmitted.
+    fn drain(&mut self, socket: &UdpSocket, destination: SocketAddr) -> Option<u32> {
+        let burst = Duration::from_micros(VIDEO_BURST_US);
+        let mut completed = None;
+        while self.has_work() {
+            let now = tokio::time::Instant::now();
+            if self.next_send > now + burst {
+                break;
+            }
+            let (packet, frame_end) = if let Some(packet) = self.high.pop_front() {
+                (packet, None)
+            } else {
+                self.video.pop_front().unwrap()
+            };
+            match socket.try_send_to(&packet, destination) {
+                Ok(_) => {
+                    let wire_bits = (packet.len() as u64 + 42).saturating_mul(8);
+                    let duration_ns = wire_bits.saturating_mul(1_000_000) / VIDEO_PACE_KBPS;
+                    self.next_send = self.next_send.max(now) + Duration::from_nanos(duration_ns);
+                    if let Some(frame_id) = frame_end {
+                        completed = Some(frame_id);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if frame_end.is_some() {
+                        self.video.push_front((packet, frame_end));
+                    } else {
+                        self.high.push_front(packet);
+                    }
+                    self.next_send = now + Duration::from_millis(1);
+                    break;
+                }
+                Err(_) => {
+                    // UDP is lossy. The viewer's NACK or keyframe request will
+                    // recover this fragment without blocking the sender.
+                }
+            }
+        }
+        completed
+    }
+}
 
 async fn run_video_sender(
     mut frames: broadcast::Receiver<EncodedVideoFrame>,
     mut commands: mpsc::Receiver<VideoCommand>,
     socket: Arc<UdpSocket>,
     token: u32,
+    request_keyframe: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let mut sender = VideoSender::new(token);
+    let mut pacer = PacedVideo::new();
     let mut endpoint: Option<SocketAddr> = None;
-    let mut next_send = tokio::time::Instant::now();
+    let mut awaiting_key = false;
+    let mut last_sent_frame: Option<u32> = None;
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(20));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let due = pacer
+            .next_due()
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(60));
         tokio::select! {
             frame = frames.recv() => {
                 let frame = match frame {
                     Ok(frame) => frame,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // A skipped prediction frame invalidates the reference
+                        // chain. Drop queued video and resume at the next
+                        // keyframe instead of sending an undecodable tail.
+                        pacer.clear_video();
+                        awaiting_key = true;
+                        if let Some(request) = &request_keyframe {
+                            request();
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return,
                 };
-                let Some(destination) = endpoint else { continue };
-                if let Ok(packets) = sender.send_frame(frame.key, false, frame.capture_us, &frame.data) {
-                    send_paced(&socket, destination, packets, &mut next_send).await;
+                if endpoint.is_none() {
+                    continue;
+                }
+                if awaiting_key {
+                    if !frame.key {
+                        continue;
+                    }
+                    awaiting_key = false;
+                }
+                if let Ok(packets) =
+                    sender.send_frame(frame.key, false, frame.capture_us, &frame.data)
+                {
+                    if let Some(frame_id) = sender.last_frame_id() {
+                        if !pacer.push_frame(packets, frame_id, frame.key) {
+                            awaiting_key = true;
+                            if let Some(request) = &request_keyframe {
+                                request();
+                            }
+                        }
+                    }
                 }
             }
             command = commands.recv() => {
                 match command {
-                    Some(VideoCommand::Endpoint(address)) => endpoint = Some(address),
+                    Some(VideoCommand::Endpoint(address)) => {
+                        if endpoint != Some(address) {
+                            endpoint = Some(address);
+                            pacer.clear_video();
+                            awaiting_key = true;
+                            last_sent_frame = None;
+                        }
+                    }
                     Some(VideoCommand::Retransmit(nack)) => {
-                        if let (Some(destination), Ok(packets)) = (endpoint, sender.retransmit(&nack)) {
-                            send_paced(&socket, destination, packets, &mut next_send).await;
+                        if endpoint.is_some() {
+                            if let Ok(packets) = sender.retransmit(&nack) {
+                                pacer.push_retransmit(packets);
+                            }
                         }
                     }
                     Some(VideoCommand::Stop) | None => return,
                 }
             }
+            _ = tokio::time::sleep_until(due), if pacer.has_work() => {
+                let Some(destination) = endpoint else { continue };
+                if let Some(frame_id) = pacer.drain(&socket, destination) {
+                    last_sent_frame = Some(frame_id);
+                    if let Ok(packet) = encode_heartbeat_datagram(token, frame_id) {
+                        let _ = socket.try_send_to(&packet, destination);
+                    }
+                }
+            }
+            _ = heartbeat.tick() => {
+                // Idle heartbeats also tell the viewer that a frame's tail was
+                // lost even when no later frame is being produced.
+                if let (Some(destination), Some(frame_id)) = (endpoint, last_sent_frame) {
+                    if let Ok(packet) = encode_heartbeat_datagram(token, frame_id) {
+                        let _ = socket.try_send_to(&packet, destination);
+                    }
+                }
+            }
         }
     }
 }
+
 async fn active_loop(
     reader: &mut OwnedReadHalf,
     sender: &ConnectionSender,
@@ -999,6 +1192,19 @@ async fn active_loop(
                                     .await?;
                             }
                         }
+                    }
+                    ControlMessage::RequestKeyframe { lease_epoch } if lease_epoch == epoch.0 => {
+                        if let Some(source) = &config.video_source {
+                            (source.request_keyframe)();
+                        }
+                        sender
+                            .send_control(
+                                control.request_id,
+                                ControlMessage::KeyframeRequested {
+                                    lease_epoch: epoch.0,
+                                },
+                            )
+                            .await?;
                     }
                     ControlMessage::SetSink {
                         lease_epoch,
@@ -1385,24 +1591,6 @@ async fn active_loop(
     }
 }
 
-async fn send_paced(
-    socket: &UdpSocket,
-    destination: SocketAddr,
-    packets: Vec<Vec<u8>>,
-    next_send: &mut tokio::time::Instant,
-) {
-    for packet in packets {
-        let now = tokio::time::Instant::now();
-        if *next_send > now {
-            tokio::time::sleep_until(*next_send).await;
-        }
-        let _ = socket.send_to(&packet, destination).await;
-        let now = tokio::time::Instant::now();
-        let bits = packet.len() as u64 * 8;
-        let duration_ns = bits.saturating_mul(1_000_000) / VIDEO_PACE_KBPS;
-        *next_send = (*next_send).max(now) + Duration::from_nanos(duration_ns);
-    }
-}
 fn controller_matches(runtime: &AgentRuntime, host_id: HostId, epoch: LeaseEpoch) -> bool {
     runtime
         .coordinator

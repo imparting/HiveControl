@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use hive_protocol::udp::{Datagram, U_VIDEO};
+use hive_protocol::udp::{Datagram, U_HEARTBEAT, U_VIDEO};
 
 use crate::packet::{decode_video_datagram, fragment_frame, Nack, VideoPacket};
 use crate::{Reassembler, ReassemblyEvent, VideoError};
@@ -46,6 +46,10 @@ impl VideoSender {
         Ok(packets)
     }
 
+    pub fn last_frame_id(&self) -> Option<u32> {
+        self.history.back().map(|(frame_id, _)| *frame_id)
+    }
+
     pub fn retransmit(&self, nack: &Nack) -> Result<Vec<Vec<u8>>, VideoError> {
         let Some((_, packets)) = self
             .history
@@ -86,11 +90,20 @@ impl VideoReceiver {
         datagram: &Datagram,
         now_ms: u64,
     ) -> Result<Vec<ReassemblyEvent>, VideoError> {
-        if datagram.kind != U_VIDEO {
-            return Err(VideoError::WrongPacketType);
-        }
         if datagram.token != self.token {
             return Ok(Vec::new());
+        }
+        if datagram.kind == U_HEARTBEAT {
+            let bytes: [u8; 4] =
+                datagram.payload.as_slice().try_into().map_err(|_| {
+                    VideoError::InvalidPayload("video heartbeat must carry a frame id")
+                })?;
+            return self
+                .reassembler
+                .note_heartbeat(u32::from_le_bytes(bytes), now_ms);
+        }
+        if datagram.kind != U_VIDEO {
+            return Err(VideoError::WrongPacketType);
         }
         let packet: VideoPacket = decode_video_datagram(datagram)?;
         self.reassembler.ingest(packet, now_ms)
