@@ -64,38 +64,17 @@ fn fallback_log_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("HiveControl").join("logs"))
 }
 
-/// Preferred startup log path: beside the executable so a portable copy leaves
-/// its diagnostics with it. If that directory is read-only, `append_startup_event`
-/// falls back to `%LOCALAPPDATA%`, then `%USERPROFILE%`, then the temp directory.
+/// Preferred startup log path: `%LOCALAPPDATA%\HiveControl\logs` by default.
+/// If that directory is not writable, `append_startup_event` falls back to
+/// `%USERPROFILE%\HiveControl\logs`, then the temp directory.
 pub fn startup_log_path() -> PathBuf {
-    startup_log_dir().join(STARTUP_LOG_FILE)
+    fallback_log_dir().join(STARTUP_LOG_FILE)
 }
 
-fn startup_log_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .unwrap_or_else(fallback_log_dir)
-}
-
-/// Appends a launch/diagnostic line beside the executable, then tries
-/// LocalAppData, the user profile directory and finally the temp directory.
+/// Appends a launch/diagnostic line under LocalAppData, falling back to the
+/// user profile directory and finally the temp directory.
 pub fn append_startup_event(level: &str, scope: &str, message: &str) -> Result<()> {
-    let primary = startup_log_dir();
     let mut failures = Vec::new();
-    match append_event_with_limit(
-        &primary,
-        STARTUP_LOG_FILE,
-        level,
-        scope,
-        message,
-        STARTUP_LOG_MAX_BYTES,
-        STARTUP_LOG_BACKUPS,
-    ) {
-        Ok(()) => return Ok(()),
-        Err(error) => failures.push(format!("{}: {error:#}", primary.display())),
-    }
-
     for fallback in fallback_log_dirs() {
         match append_event_with_limit(
             &fallback,

@@ -75,10 +75,11 @@ shared password; it does not provide end-to-end encryption or confidentiality
 against a network attacker.
 
 - Agent configuration: `%ProgramData%\HiveControl\agent.json`
-- UI startup/diagnostic log: `HiveControl.startup.log` beside the executable.
-  When that directory is not writable it falls back to
-  `%LOCALAPPDATA%\HiveControl\logs`, then `%USERPROFILE%\HiveControl\logs`.
-  Passwords in command-line arguments are redacted.
+- UI startup/diagnostic log:
+  `%LOCALAPPDATA%\HiveControl\logs\HiveControl.startup.log`. When that
+  directory is not writable it falls back to
+  `%USERPROFILE%\HiveControl\logs\HiveControl.startup.log`, then the
+  temporary directory. Passwords in command-line arguments are redacted.
 - Agent/service logs: `%ProgramData%\HiveControl\logs\agent.log` and
   `service.log` (rolling, 4 MiB per file, 5 backups)
 - Host groups: `%APPDATA%\HiveControl\groups.json`
@@ -137,10 +138,9 @@ machines, run:
 
 The result is `dist\HiveControl-Windows-x64-OneFile.exe`. Double-clicking the
 executable starts the desktop UI; `ui` remains available as an explicit command.
-Each launch writes `HiveControl.startup.log` beside the executable (falling
-back to `%LOCALAPPDATA%\HiveControl\logs`, then
-`%USERPROFILE%\HiveControl\logs` if read-only) with the launch environment,
-UI/window/tray lifecycle and any fatal error. GPUI's DirectX shaders, the
+Each launch writes `%LOCALAPPDATA%\HiveControl\logs\HiveControl.startup.log`
+(falling back to `%USERPROFILE%\HiveControl\logs` if read-only) with the
+launch environment, UI/window/tray lifecycle and any fatal error. GPUI's DirectX shaders, the
 application icon, UI assets/themes/translations and the pinned KM04 runtime are
 compiled or embedded into the release executable; target machines do not need
 the Cargo source tree, `fxc.exe`, or a separate `gbild64.dll`. The embedded KM04

@@ -141,10 +141,8 @@ fn show_error_dialog(title: &str, message: &str) {
         r#"{message}
 
 日志文件：{}
-回退目录：%LOCALAPPDATA%\HiveControl\logs\{}
-或 %USERPROFILE%\HiveControl\logs\{}"#,
+若 LocalAppData 不可写，则回退到 %USERPROFILE%\HiveControl\logs\{}"#,
         hive_service::logging::startup_log_path().display(),
-        hive_service::logging::STARTUP_LOG_FILE,
         hive_service::logging::STARTUP_LOG_FILE,
     );
     let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
