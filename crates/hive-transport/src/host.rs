@@ -295,11 +295,13 @@ impl HostPool {
             return Ok(profile);
         }
         if self.policy.zoomed() == Some(session_id) || connected_count <= 1 {
-            Ok(VideoProfile::solo())
+            // Match uulan's tested smooth target instead of starting a
+            // single LAN viewer at native 4K/144 fps and saturating the link.
+            Ok(VideoProfile::smooth())
         } else if connected_count <= 4 {
-            Ok(VideoProfile::grid4())
+            Ok(VideoProfile::grid4_smooth())
         } else {
-            Ok(VideoProfile::grid9())
+            Ok(VideoProfile::grid9_smooth())
         }
     }
 

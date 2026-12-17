@@ -29,11 +29,19 @@ use crate::{read_frame, write_frame, TransportError};
 
 const FORCE_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRateTargets {
+    pub fps: u32,
+    pub kbps: u32,
+}
+
 #[derive(Clone)]
 pub struct AgentVideoSource {
     pub frames: broadcast::Sender<EncodedVideoFrame>,
     pub request_keyframe: Arc<dyn Fn() + Send + Sync>,
     pub set_profile: Arc<dyn Fn(VideoProfile) + Send + Sync>,
+    pub set_rate: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    rate_targets: Arc<Mutex<VideoRateTargets>>,
 }
 
 impl AgentVideoSource {
@@ -42,6 +50,11 @@ impl AgentVideoSource {
             frames,
             request_keyframe: Arc::new(|| {}),
             set_profile: Arc::new(|_| {}),
+            set_rate: Arc::new(|_, _| {}),
+            rate_targets: Arc::new(Mutex::new(VideoRateTargets {
+                fps: 30,
+                kbps: 3_000,
+            })),
         }
     }
 
@@ -54,7 +67,28 @@ impl AgentVideoSource {
             frames,
             request_keyframe,
             set_profile,
+            set_rate: Arc::new(|_, _| {}),
+            rate_targets: Arc::new(Mutex::new(VideoRateTargets {
+                fps: 30,
+                kbps: 3_000,
+            })),
         }
+    }
+
+    pub fn with_rate_callback(mut self, set_rate: Arc<dyn Fn(u32, u32) + Send + Sync>) -> Self {
+        self.set_rate = set_rate;
+        self
+    }
+
+    pub fn set_rate_targets(&self, fps: u32, kbps: u32) {
+        *self.rate_targets.lock().unwrap() = VideoRateTargets {
+            fps: fps.max(1),
+            kbps: kbps.max(1),
+        };
+    }
+
+    fn rate_targets(&self) -> Arc<Mutex<VideoRateTargets>> {
+        Arc::clone(&self.rate_targets)
     }
 }
 
@@ -100,7 +134,10 @@ pub struct AgentConfig {
 
 enum PeerCommand {
     PrepareTakeover(oneshot::Sender<bool>),
-    UdpHello(SocketAddr),
+    UdpHello {
+        address: SocketAddr,
+        last_frame_id: u32,
+    },
     VideoNack(Nack),
     Kicked,
 }
@@ -401,8 +438,15 @@ async fn handle_udp_datagram(
     }
     if packet.kind == U_HELLO {
         if packet.payload.len() == 4 {
+            let last_frame_id =
+                u32::from_le_bytes(packet.payload[..4].try_into().expect("four-byte payload"));
             if let Some(commands) = runtime.peer_sender(packet.token, source.ip()) {
-                let _ = commands.send(PeerCommand::UdpHello(source)).await;
+                let _ = commands
+                    .send(PeerCommand::UdpHello {
+                        address: source,
+                        last_frame_id,
+                    })
+                    .await;
             }
         }
         return;
@@ -790,6 +834,8 @@ async fn run_active_connection(
             media,
             udp_token,
             keyframe_callback.clone(),
+            source.rate_targets(),
+            Arc::clone(&source.set_rate),
         ));
         (Some(task), Some(commands))
     } else {
@@ -807,22 +853,41 @@ async fn run_active_connection(
         // announcement (or an actual endpoint move) starts a new stream; repeated
         // hello packets from the same viewer must not request keyframes.
         let mut video_endpoint: Option<SocketAddr> = None;
+        let mut last_zero_frame_hello: Option<Instant> = None;
         while let Some(command) = peer_rx.recv().await {
             match command {
                 PeerCommand::PrepareTakeover(reply) => {
                     let safe = command_sink.release_all().is_ok();
                     let _ = reply.send(safe);
                 }
-                PeerCommand::UdpHello(address) => {
-                    if video_endpoint == Some(address) {
-                        continue;
-                    }
-                    video_endpoint = Some(address);
-                    if let Some(request_keyframe) = &request_keyframe {
-                        request_keyframe();
-                    }
-                    if let Some(commands) = &video_commands {
-                        let _ = commands.send(VideoCommand::Endpoint(address)).await;
+                PeerCommand::UdpHello {
+                    address,
+                    last_frame_id,
+                } => {
+                    if video_endpoint != Some(address) {
+                        video_endpoint = Some(address);
+                        last_zero_frame_hello = Some(Instant::now());
+                        if let Some(request_keyframe) = &request_keyframe {
+                            request_keyframe();
+                        }
+                        if let Some(commands) = &video_commands {
+                            let _ = commands.send(VideoCommand::Endpoint(address)).await;
+                        }
+                    } else if last_frame_id == 0 {
+                        // The viewer repeats U_HELLO every 50 ms until its first
+                        // complete frame. If the first keyframe itself was lost,
+                        // ask for another one after two seconds rather than
+                        // leaving the viewer black forever.
+                        if last_zero_frame_hello
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+                        {
+                            last_zero_frame_hello = Some(Instant::now());
+                            if let Some(request_keyframe) = &request_keyframe {
+                                request_keyframe();
+                            }
+                        }
+                    } else {
+                        last_zero_frame_hello = None;
                     }
                 }
                 PeerCommand::VideoNack(nack) => {
@@ -909,6 +974,7 @@ struct PacedVideo {
     high: VecDeque<Vec<u8>>,
     video: VecDeque<(Vec<u8>, Option<u32>)>,
     next_send: tokio::time::Instant,
+    send_errors: u32,
 }
 
 impl PacedVideo {
@@ -917,6 +983,7 @@ impl PacedVideo {
             high: VecDeque::new(),
             video: VecDeque::new(),
             next_send: tokio::time::Instant::now(),
+            send_errors: 0,
         }
     }
 
@@ -958,6 +1025,14 @@ impl PacedVideo {
         !self.high.is_empty() || !self.video.is_empty()
     }
 
+    fn backlog(&self) -> usize {
+        self.video.len()
+    }
+
+    fn take_send_errors(&mut self) -> u32 {
+        std::mem::take(&mut self.send_errors)
+    }
+
     fn next_due(&self) -> Option<tokio::time::Instant> {
         self.has_work().then_some(self.next_send)
     }
@@ -997,11 +1072,134 @@ impl PacedVideo {
                 }
                 Err(_) => {
                     // UDP is lossy. The viewer's NACK or keyframe request will
-                    // recover this fragment without blocking the sender.
+                    // recover this fragment without blocking the sender, but
+                    // repeated local send errors also mean the link is busy.
+                    self.send_errors = self.send_errors.saturating_add(1);
                 }
             }
         }
         completed
+    }
+}
+
+const RATE_FLOOR_KBPS: u32 = 2_000;
+const RATE_BACKLOG_PACKETS: usize = 192;
+const RATE_NACK_THRESHOLD: u32 = 2;
+const RATE_CLEAN_WINDOWS: u32 = 8;
+const RATE_HOLD_WINDOWS: u32 = 4;
+
+/// Small uulan-style rate controller for the Agent's sender. The profile is
+/// the ceiling; packet loss reported by NACKs, pacer backlog, or local UDP
+/// send errors cuts the encoder bitrate in 20% steps. After a clean period it
+/// probes back up slowly. This prevents a high-bitrate profile from entering a
+/// loss -> NACK -> keyframe -> more-loss feedback loop.
+#[derive(Debug)]
+struct RateAdaptor {
+    ceiling: VideoRateTargets,
+    current: VideoRateTargets,
+    nack_fragments: u32,
+    keyframes: u32,
+    backlog_peak: usize,
+    send_errors: u32,
+    clean_windows: u32,
+    hold_windows: u32,
+    initialized: bool,
+}
+
+impl RateAdaptor {
+    fn new() -> Self {
+        let initial = VideoRateTargets {
+            fps: 30,
+            kbps: 3_000,
+        };
+        Self {
+            ceiling: initial,
+            current: initial,
+            nack_fragments: 0,
+            keyframes: 0,
+            backlog_peak: 0,
+            send_errors: 0,
+            clean_windows: 0,
+            hold_windows: 0,
+            initialized: false,
+        }
+    }
+
+    fn reset_window(&mut self) {
+        self.nack_fragments = 0;
+        self.keyframes = 0;
+        self.backlog_peak = 0;
+        self.send_errors = 0;
+    }
+
+    fn sync_targets(&mut self, targets: VideoRateTargets) -> Option<VideoRateTargets> {
+        if !self.initialized || targets != self.ceiling {
+            self.initialized = true;
+            self.ceiling = targets;
+            self.current = targets;
+            self.reset_window();
+            self.clean_windows = 0;
+            self.hold_windows = 2;
+            return Some(targets);
+        }
+        None
+    }
+
+    fn note_nack(&mut self, fragments: usize) {
+        self.nack_fragments = self.nack_fragments.saturating_add(fragments.max(1) as u32);
+    }
+
+    fn note_keyframe(&mut self) {
+        self.keyframes = self.keyframes.saturating_add(1);
+    }
+
+    fn note_congestion(&mut self) {
+        self.backlog_peak = self.backlog_peak.max(RATE_BACKLOG_PACKETS);
+    }
+
+    fn note_backlog(&mut self, packets: usize) {
+        self.backlog_peak = self.backlog_peak.max(packets);
+    }
+
+    fn note_send_errors(&mut self, errors: u32) {
+        self.send_errors = self.send_errors.saturating_add(errors);
+    }
+
+    fn tick(&mut self, targets: VideoRateTargets) -> Option<VideoRateTargets> {
+        if let Some(changed) = self.sync_targets(targets) {
+            return Some(changed);
+        }
+        // Repeated keyframes in one second mean the viewer is repeatedly
+        // losing the reference chain, not just one isolated NACK.
+        let congested = self.nack_fragments >= RATE_NACK_THRESHOLD
+            || self.keyframes >= 3
+            || self.backlog_peak >= RATE_BACKLOG_PACKETS
+            || self.send_errors >= 2;
+        self.reset_window();
+        if congested {
+            self.clean_windows = 0;
+            self.hold_windows = 2;
+            if self.current.kbps > RATE_FLOOR_KBPS {
+                let reduced = (self.current.kbps * 4 / 5).max(RATE_FLOOR_KBPS);
+                let reduced = reduced.min(self.current.kbps.saturating_sub(1));
+                self.current.kbps = reduced;
+                return Some(self.current);
+            }
+            return None;
+        }
+        if self.hold_windows > 0 {
+            self.hold_windows -= 1;
+            return None;
+        }
+        self.clean_windows = self.clean_windows.saturating_add(1);
+        if self.clean_windows >= RATE_CLEAN_WINDOWS && self.current.kbps < self.ceiling.kbps {
+            self.clean_windows = 0;
+            self.hold_windows = RATE_HOLD_WINDOWS;
+            let step = (self.current.kbps / 10).max(500);
+            self.current.kbps = (self.current.kbps + step).min(self.ceiling.kbps);
+            return Some(self.current);
+        }
+        None
     }
 }
 
@@ -1011,14 +1209,19 @@ async fn run_video_sender(
     socket: Arc<UdpSocket>,
     token: u32,
     request_keyframe: Option<Arc<dyn Fn() + Send + Sync>>,
+    rate_targets: Arc<Mutex<VideoRateTargets>>,
+    set_rate: Arc<dyn Fn(u32, u32) + Send + Sync>,
 ) {
     let mut sender = VideoSender::new(token);
     let mut pacer = PacedVideo::new();
+    let mut adapt = RateAdaptor::new();
     let mut endpoint: Option<SocketAddr> = None;
     let mut awaiting_key = false;
     let mut last_sent_frame: Option<u32> = None;
     let mut heartbeat = tokio::time::interval(Duration::from_millis(20));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut adapt_tick = tokio::time::interval(Duration::from_secs(1));
+    adapt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let due = pacer
             .next_due()
@@ -1043,6 +1246,9 @@ async fn run_video_sender(
                 if endpoint.is_none() {
                     continue;
                 }
+                if frame.key {
+                    adapt.note_keyframe();
+                }
                 if awaiting_key {
                     if !frame.key {
                         continue;
@@ -1054,6 +1260,7 @@ async fn run_video_sender(
                 {
                     if let Some(frame_id) = sender.last_frame_id() {
                         if !pacer.push_frame(packets, frame_id, frame.key) {
+                            adapt.note_congestion();
                             awaiting_key = true;
                             if let Some(request) = &request_keyframe {
                                 request();
@@ -1073,6 +1280,7 @@ async fn run_video_sender(
                         }
                     }
                     Some(VideoCommand::Retransmit(nack)) => {
+                        adapt.note_nack(nack.indices.len());
                         if endpoint.is_some() {
                             if let Ok(packets) = sender.retransmit(&nack) {
                                 pacer.push_retransmit(packets);
@@ -1098,6 +1306,14 @@ async fn run_video_sender(
                     if let Ok(packet) = encode_heartbeat_datagram(token, frame_id) {
                         let _ = socket.try_send_to(&packet, destination);
                     }
+                }
+            }
+            _ = adapt_tick.tick() => {
+                let targets = *rate_targets.lock().unwrap();
+                adapt.note_backlog(pacer.backlog());
+                adapt.note_send_errors(pacer.take_send_errors());
+                if let Some(next) = adapt.tick(targets) {
+                    (set_rate)(next.fps, next.kbps);
                 }
             }
         }
@@ -1170,6 +1386,10 @@ async fn active_loop(
                             Ok(negotiated) => {
                                 if let Some(source) = &config.video_source {
                                     (source.set_profile)(profile);
+                                    source.set_rate_targets(
+                                        negotiated.fps as u32,
+                                        negotiated.max_kbps,
+                                    );
                                 }
                                 sender
                                     .send_control(
@@ -1625,5 +1845,49 @@ fn new_udp_token() -> u32 {
         1
     } else {
         token
+    }
+}
+
+#[cfg(test)]
+mod rate_adaptor_tests {
+    use super::*;
+
+    fn targets(kbps: u32) -> VideoRateTargets {
+        VideoRateTargets { fps: 30, kbps }
+    }
+
+    #[test]
+    fn nacks_cut_bitrate_and_clean_windows_recover_it() {
+        let mut adapt = RateAdaptor::new();
+        assert_eq!(adapt.tick(targets(3_000)), Some(targets(3_000)));
+        adapt.note_nack(3);
+        assert_eq!(adapt.tick(targets(3_000)), Some(targets(2_400)));
+        // Hold-down prevents an immediate probe after a cut.
+        assert_eq!(adapt.tick(targets(3_000)), None);
+        assert_eq!(adapt.tick(targets(3_000)), None);
+        let mut recovered = None;
+        for _ in 0..RATE_CLEAN_WINDOWS {
+            recovered = adapt.tick(targets(3_000));
+        }
+        assert_eq!(recovered, Some(targets(2_900)));
+    }
+
+    #[test]
+    fn backlog_cuts_but_never_below_floor() {
+        let mut adapt = RateAdaptor::new();
+        adapt.tick(targets(2_000));
+        adapt.note_congestion();
+        assert_eq!(adapt.tick(targets(2_000)), None);
+        assert_eq!(adapt.current.kbps, RATE_FLOOR_KBPS);
+    }
+
+    #[test]
+    fn profile_change_resets_controller_to_the_new_ceiling() {
+        let mut adapt = RateAdaptor::new();
+        adapt.tick(targets(3_000));
+        adapt.note_nack(4);
+        assert_eq!(adapt.tick(targets(3_000)), Some(targets(2_400)));
+        assert_eq!(adapt.tick(targets(6_000)), Some(targets(6_000)));
+        assert_eq!(adapt.current.kbps, 6_000);
     }
 }

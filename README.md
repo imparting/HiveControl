@@ -30,6 +30,13 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   continuous Host-side UDP receiver. The Agent paces at uulan's 750 Mbit/s
   default while keeping NACK retransmits ahead of queued video, and repeated
   viewer heartbeats no longer trigger periodic keyframes.
+- uulan-style LAN video defaults: automatic single-viewer streams start at
+  1080p30 (~3 Mbit/s), four streams at 720p30, and nine at 540p30, with higher
+  profiles available manually. The Agent backs off bitrate on NACK, pacer
+  backlog, keyframe storms and UDP send errors; the viewer decodes a batch and
+  presents only the newest picture instead of presenting every stale frame, and
+  normal mode keeps the local cursor overlay out of the encoded video so pointer
+  movement has no capture/encode latency.
 - LAN discovery request/reply with TCP/media ports, primary display metadata,
   Agent-enabled state and a live Sink status snapshot (selection, hardware
   presence, fallback/fault flags and aggregated error count).
@@ -43,8 +50,9 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
 - An Agent service supervisor that watches `agent.json`, launches/restarts the
   session worker in the active console session, and transports clipping,
   display-mode rollback and Sink status messages.
-- A GPUI launcher with live LAN discovery, address/password entry, device
-  selection, live local Sink status and Agent enable/password controls. The
+- A GPUI launcher with live LAN discovery, per-host remembered passwords,
+  one-click reconnect from the discovered-device list, manual address/password
+  entry, live local Sink status and Agent enable/password controls. The
   release binary uses the Windows GUI subsystem so launching the UI does not
   open a console window; debug builds keep the console attached for diagnostics.
   The Agent control attempts direct write first and requests elevation through
@@ -90,6 +98,8 @@ against a network attacker.
   `service.log` (rolling, 4 MiB per file, 5 backups)
 - Host groups: `%APPDATA%\HiveControl\groups.json`
 - Host hotkey configuration: `%APPDATA%\HiveControl\hotkeys.json`
+- Saved connection passwords and recent hosts:
+  `%APPDATA%\HiveControl\connections.json`
 
 The installer protects the Agent directory so standard users have read-only
 access while SYSTEM and Administrators can modify it. The UI requests

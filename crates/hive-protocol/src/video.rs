@@ -29,6 +29,19 @@ impl VideoProfile {
         }
     }
 
+    /// uulan's "Smooth" sweet spot for a single LAN viewer: 1080p30 at
+    /// 2-3 Mbit/s is far more responsive than pushing native 4K/144 fps over
+    /// Wi-Fi or a busy remote encoder. Users can still select a higher manual
+    /// profile when their link can sustain it.
+    pub const fn smooth() -> Self {
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 30,
+            max_kbps: 3_000,
+        }
+    }
+
     /// Four previews: clear enough to read while keeping aggregate LAN load sane.
     pub const fn grid4() -> Self {
         Self {
@@ -46,6 +59,28 @@ impl VideoProfile {
             max_height: 540,
             max_fps: 30,
             max_kbps: 8_000,
+        }
+    }
+
+    /// Four-session auto profile: 720p30 keeps four simultaneous encoders
+    /// light enough for Wi-Fi and software encoders.
+    pub const fn grid4_smooth() -> Self {
+        Self {
+            max_width: 1280,
+            max_height: 720,
+            max_fps: 30,
+            max_kbps: 3_000,
+        }
+    }
+
+    /// Nine-session auto profile: compact thumbnails at the same 30 fps
+    /// cadence, with a lower per-stream cap.
+    pub const fn grid9_smooth() -> Self {
+        Self {
+            max_width: 960,
+            max_height: 540,
+            max_fps: 30,
+            max_kbps: 2_000,
         }
     }
 

@@ -1,3 +1,4 @@
+pub mod connections;
 pub mod model;
 pub mod theme;
 pub mod view;

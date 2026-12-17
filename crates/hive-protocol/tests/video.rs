@@ -39,6 +39,52 @@ fn default_profiles_match_the_locked_performance_baseline() {
             max_kbps: 8_000
         }
     );
+    assert_eq!(
+        VideoProfile::smooth(),
+        VideoProfile {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 30,
+            max_kbps: 3_000
+        }
+    );
+    assert_eq!(
+        VideoProfile::grid4_smooth(),
+        VideoProfile {
+            max_width: 1280,
+            max_height: 720,
+            max_fps: 30,
+            max_kbps: 3_000
+        }
+    );
+    assert_eq!(
+        VideoProfile::grid9_smooth(),
+        VideoProfile {
+            max_width: 960,
+            max_height: 540,
+            max_fps: 30,
+            max_kbps: 2_000
+        }
+    );
+}
+
+#[test]
+fn smooth_profile_matches_uulans_lan_target() {
+    let result = negotiate(&VideoProfile::smooth(), &display(2560, 1440, 144)).unwrap();
+    assert_eq!(
+        (result.width, result.height, result.fps, result.max_kbps),
+        (1920, 1080, 30, 3_000)
+    );
+    let four = negotiate(&VideoProfile::grid4_smooth(), &display(1920, 1080, 60)).unwrap();
+    assert_eq!(
+        (four.width, four.height, four.fps, four.max_kbps),
+        (1280, 720, 30, 3_000)
+    );
+    let nine = negotiate(&VideoProfile::grid9_smooth(), &display(1920, 1080, 60)).unwrap();
+    assert_eq!(
+        (nine.width, nine.height, nine.fps, nine.max_kbps),
+        (960, 540, 30, 2_000)
+    );
 }
 
 #[test]

@@ -25,6 +25,7 @@ pub struct CaptureSession {
     width: u32,
     height: u32,
     fps: u32,
+    kbps: u32,
     pending_capture_us: Option<u64>,
     next_frame_at: Instant,
     next_id: Arc<AtomicU32>,
@@ -43,9 +44,11 @@ impl CaptureSession {
         let com = ComGuard::init();
         let mf = MfGuard::startup().context("start Media Foundation")?;
         let mut capture = Capture::new(display).context("start desktop capture")?;
-        // Desktop Duplication excludes the pointer from the desktop image. Draw
-        // it explicitly so the viewer always sees the remote cursor and its shape.
-        capture.cursor_in_video = true;
+        // Like uulan's default viewer, keep the pointer out of the encoded
+        // picture. The local console cursor is drawn immediately over the tile,
+        // so pointer movement has zero network/encode latency; drawing it into
+        // the stream would make the pointer visibly lag behind the hand.
+        capture.cursor_in_video = false;
         let native = capture.native;
         let display_mode = crate::resolution::current_mode(display).unwrap_or(DisplayMode {
             display_id: display.id,
@@ -74,6 +77,7 @@ impl CaptureSession {
             width: u32::from(negotiated.width),
             height: u32::from(negotiated.height),
             fps: u32::from(negotiated.fps),
+            kbps: negotiated.max_kbps,
             pending_capture_us: None,
             next_frame_at: Instant::now(),
             next_id,
@@ -119,8 +123,14 @@ impl CaptureSession {
         }
     }
 
-    pub fn set_rate(&self, fps: u32, kbps: u32) {
+    pub fn set_rate(&mut self, fps: u32, kbps: u32) {
+        let fps = fps.max(1);
         self.encoder.set_rate(fps, kbps);
+        self.kbps = kbps;
+        if self.fps != fps {
+            self.fps = fps;
+            self.next_frame_at = Instant::now();
+        }
     }
 
     /// Rebuilds the encoder for a new Host layout profile while keeping the capture
@@ -130,6 +140,18 @@ impl CaptureSession {
         self.refresh_display_mode();
         let negotiated = negotiate(&profile, &self.display_mode)
             .context("negotiate replacement capture profile")?;
+        if self.profile == profile
+            && self.width == u32::from(negotiated.width)
+            && self.height == u32::from(negotiated.height)
+            && self.fps == u32::from(negotiated.fps)
+            && self.kbps == negotiated.max_kbps
+        {
+            // HostPool re-applies the desired profile after connecting. Do not
+            // tear down a healthy encoder when nothing actually changed; just
+            // ask for a fresh reference frame for the new viewer.
+            self.request_keyframe();
+            return Ok(());
+        }
         let encoder = build_encoder(
             &self.capture,
             negotiated,
@@ -142,6 +164,7 @@ impl CaptureSession {
         self.width = u32::from(negotiated.width);
         self.height = u32::from(negotiated.height);
         self.fps = u32::from(negotiated.fps);
+        self.kbps = negotiated.max_kbps;
         self.pending_capture_us = None;
         self.next_frame_at = Instant::now();
         self.request_keyframe();
@@ -250,6 +273,7 @@ pub struct CaptureMetadata {
 
 enum CaptureCommand {
     SetProfile(VideoProfile),
+    SetRate { fps: u32, kbps: u32 },
 }
 
 pub struct CaptureThread {
@@ -274,13 +298,15 @@ impl CaptureThread {
         let join = std::thread::Builder::new()
             .name("hive-capture".into())
             .spawn(move || {
-                let mut session = match CaptureSession::new(&display, &profile, output) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(format!("{error:#}")));
-                        return;
-                    }
-                };
+                let mut active_profile = profile;
+                let mut session =
+                    match CaptureSession::new(&display, &active_profile, Arc::clone(&output)) {
+                        Ok(session) => session,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(format!("{error:#}")));
+                            return;
+                        }
+                    };
                 let metadata = CaptureMetadata {
                     display_name: display.name.clone(),
                     native_size: session.native_size(),
@@ -292,32 +318,73 @@ impl CaptureThread {
                 if ready_tx.send(Ok(metadata)).is_err() {
                     return;
                 }
-                while !thread_stop.load(Ordering::Relaxed) {
-                    loop {
-                        match receiver.try_recv() {
-                            Ok(CaptureCommand::SetProfile(next)) => {
-                                if let Err(error) = session.set_profile(next) {
-                                    *thread_error.lock().unwrap() = Some(format!("{error:#}"));
+                'capture: loop {
+                    let mut restart = false;
+                    while !thread_stop.load(Ordering::Relaxed) {
+                        loop {
+                            match receiver.try_recv() {
+                                Ok(CaptureCommand::SetProfile(next)) => {
+                                    match session.set_profile(next) {
+                                        Ok(()) => active_profile = next,
+                                        Err(error) => {
+                                            *thread_error.lock().unwrap() =
+                                                Some(format!("{error:#}"));
+                                            restart = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(CaptureCommand::SetRate { fps, kbps }) => {
+                                    session.set_rate(fps, kbps);
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
                                     thread_stop.store(true, Ordering::Relaxed);
                                     break;
                                 }
                             }
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                thread_stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
+                        }
+                        if restart || thread_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if thread_keyframe.swap(false, Ordering::AcqRel) {
+                            session.request_keyframe();
+                        }
+                        if let Err(error) = session.tick(100) {
+                            *thread_error.lock().unwrap() = Some(format!("{error:#}"));
+                            crate::log(format!("capture session error; restarting: {error:#}"));
+                            restart = true;
+                            break;
                         }
                     }
                     if thread_stop.load(Ordering::Relaxed) {
-                        break;
+                        break 'capture;
                     }
-                    if thread_keyframe.swap(false, Ordering::AcqRel) {
-                        session.request_keyframe();
+                    if !restart {
+                        continue;
                     }
-                    if let Err(error) = session.tick(100) {
-                        *thread_error.lock().unwrap() = Some(format!("{error:#}"));
-                        break;
+
+                    // A Desktop Duplication / encoder failure must not leave the
+                    // Agent alive with a frozen picture while input keeps
+                    // working. Drop the broken pipeline and recreate it with
+                    // the last successfully applied profile.
+                    drop(session);
+                    loop {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if thread_stop.load(Ordering::Relaxed) {
+                            break 'capture;
+                        }
+                        match CaptureSession::new(&display, &active_profile, Arc::clone(&output)) {
+                            Ok(next) => {
+                                session = next;
+                                *thread_error.lock().unwrap() = None;
+                                break;
+                            }
+                            Err(error) => {
+                                *thread_error.lock().unwrap() = Some(format!("{error:#}"));
+                                crate::log(format!("capture restart failed: {error:#}"));
+                            }
+                        }
                     }
                 }
             })
@@ -358,6 +425,13 @@ impl CaptureThread {
         let commands = self.commands.clone();
         Arc::new(move |profile| {
             let _ = commands.send(CaptureCommand::SetProfile(profile));
+        })
+    }
+
+    pub fn rate_callback(&self) -> Arc<dyn Fn(u32, u32) + Send + Sync> {
+        let commands = self.commands.clone();
+        Arc::new(move |fps, kbps| {
+            let _ = commands.send(CaptureCommand::SetRate { fps, kbps });
         })
     }
 
@@ -432,11 +506,26 @@ impl DisplaySession {
         self.renderer.resize(size)
     }
 
+    /// Decodes one access unit without presenting it yet. The render loop
+    /// decodes a whole batch and then presents only the newest picture, like
+    /// uulan, instead of doing one swap-chain Present per queued frame.
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        frame_id: u32,
+    ) -> Result<Option<crate::decoder::Decoded>> {
+        self.decoder.decode(data, frame_id)
+    }
+
+    pub fn draw_decoded(&mut self, decoded: &crate::decoder::Decoded) -> Result<()> {
+        self.renderer.draw(decoded, (self.width, self.height))
+    }
+
     pub fn decode_and_draw(&mut self, data: &[u8], frame_id: u32) -> Result<bool> {
-        let Some(decoded) = self.decoder.decode(data, frame_id)? else {
+        let Some(decoded) = self.decode(data, frame_id)? else {
             return Ok(false);
         };
-        self.renderer.draw(&decoded, (self.width, self.height))?;
+        self.draw_decoded(&decoded)?;
         Ok(true)
     }
 

@@ -79,6 +79,7 @@ const ID_VIDEO_QHD: usize = 6103;
 const ID_VIDEO_FHD: usize = 6104;
 const ID_VIDEO_HD: usize = 6105;
 const ID_VIDEO_PREVIEW: usize = 6106;
+const ID_VIDEO_SMOOTH: usize = 6107;
 const ID_FORCE_TAKEOVER: usize = 7001;
 const ID_CONNECT_AGENT: usize = 7002;
 
@@ -342,6 +343,7 @@ fn install_menu(hwnd: HWND) -> Result<()> {
         }
         for (id, label) in [
             (ID_VIDEO_AUTO, "自动（按会话数）"),
+            (ID_VIDEO_SMOOTH, "流畅优先 · 1080p · 30 fps · 3 Mbit/s"),
             (ID_VIDEO_NATIVE, "原生 / 4K · 最高 144 fps"),
             (ID_VIDEO_QHD, "2K · 最高 120 fps"),
             (ID_VIDEO_FHD, "1080p · 最高 60 fps"),
@@ -1392,6 +1394,11 @@ impl ConsoleState {
             ID_VIDEO_AUTO => {
                 let _ = self.backend.send(ConsoleCommand::SetVideoProfile(None));
             }
+            ID_VIDEO_SMOOTH => {
+                let _ = self.backend.send(ConsoleCommand::SetVideoProfile(Some(
+                    VideoProfile::smooth(),
+                )));
+            }
             ID_VIDEO_NATIVE => {
                 let _ = self.backend.send(ConsoleCommand::SetVideoProfile(Some(
                     VideoProfile::native(),
@@ -1975,14 +1982,6 @@ unsafe extern "system" fn tile_wndproc(
                     return LRESULT(1);
                 }
                 return LRESULT(0);
-            }
-            WM_SETCURSOR
-                if (*pointer).relative_mouse
-                    && (*pointer).mode != InputMode::Paused
-                    && GetForegroundWindow() == parent =>
-            {
-                SetCursor(HCURSOR::default());
-                return LRESULT(1);
             }
             _ => {}
         }

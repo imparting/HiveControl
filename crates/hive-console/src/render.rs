@@ -103,10 +103,16 @@ impl VideoSession {
         self.cv.notify_all();
     }
 
-    fn wait_batch(&self) -> FrameBatch {
+    fn wait_batch(&self, timeout: Duration) -> FrameBatch {
+        let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap();
         while state.frames.is_empty() && !state.closed {
-            state = self.cv.wait(state).unwrap();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = self.cv.wait_timeout(state, remaining).unwrap();
+            state = next;
         }
         FrameBatch {
             frames: state.frames.drain(..).collect(),
@@ -353,13 +359,14 @@ fn render_loop(
 ) {
     let mut skip_until_key = false;
     let mut last_keyframe_request: Option<Instant> = None;
+    let mut last_rendered_at = Instant::now();
     let mut stats = StatsAccum::default();
 
     loop {
         if handle_commands(&mut session, &commands) {
             return;
         }
-        let batch = video.wait_batch();
+        let batch = video.wait_batch(Duration::from_millis(500));
         if handle_commands(&mut session, &commands) {
             return;
         }
@@ -367,11 +374,19 @@ fn render_loop(
             if batch.closed {
                 return;
             }
+            // If the prediction chain was broken and the keyframe request was
+            // lost, do not wait forever with a frozen picture. A static
+            // desktop can legitimately have no new frames, so re-request only
+            // after a couple of seconds; the Agent can resend the last image
+            // as a keyframe.
+            if last_rendered_at.elapsed() >= Duration::from_secs(2) {
+                request_keyframe(&backend, session_id, &mut last_keyframe_request);
+                last_rendered_at = Instant::now();
+            }
             continue;
         }
 
         for queued in &batch.frames {
-            stats.frames = stats.frames.saturating_add(1);
             stats.bytes = stats.bytes.saturating_add(queued.frame.data.len() as u64);
             if let Some(latency_ms) = capture_age_ms(queued.frame.capture_us) {
                 stats.latency_ms = Some(latency_ms);
@@ -412,6 +427,7 @@ fn render_loop(
             }
         }
 
+        let mut newest: Option<hive_media::decoder::Decoded> = None;
         for queued in frames {
             if skip_until_key {
                 if !queued.frame.key {
@@ -421,21 +437,37 @@ fn render_loop(
                 skip_until_key = false;
                 session.flush();
             }
-            match session.decode_and_draw(&queued.frame.data, queued.frame.id) {
-                Ok(true) => {
+            match session.decode(&queued.frame.data, queued.frame.id) {
+                Ok(Some(decoded)) => {
                     if let Some(latency_ms) = capture_age_ms(queued.frame.capture_us) {
                         stats.latency_ms = Some(latency_ms);
                     }
+                    // Decode the whole batch to keep the reference chain, but
+                    // present only the newest picture once. This is uulan's
+                    // render-thread batching policy and avoids a Present per
+                    // stale frame when the viewer briefly falls behind.
+                    newest = Some(decoded);
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(_) => {
                     stats.dropped = stats.dropped.saturating_add(1);
                     session.flush();
                     skip_until_key = true;
+                    newest = None;
                     request_keyframe(&backend, session_id, &mut last_keyframe_request);
                 }
             }
-            stats.publish(&metrics, Instant::now());
+        }
+        if let Some(decoded) = newest.as_ref() {
+            if session.draw_decoded(decoded).is_ok() {
+                stats.frames = stats.frames.saturating_add(1);
+                last_rendered_at = Instant::now();
+            } else {
+                stats.dropped = stats.dropped.saturating_add(1);
+                session.flush();
+                skip_until_key = true;
+                request_keyframe(&backend, session_id, &mut last_keyframe_request);
+            }
         }
         stats.publish(&metrics, Instant::now());
     }

@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures::channel::mpsc as futures_mpsc;
 use futures::StreamExt;
@@ -6,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, TitleBar};
@@ -20,6 +22,7 @@ use hive_service::config::{
 use hive_transport::client::normalize_agent_address;
 use hive_transport::discovery::{default_ipv4_targets, discover_once};
 
+use crate::connections::SavedConnections;
 use crate::model::{Page, UiModel};
 use crate::theme;
 
@@ -248,6 +251,7 @@ struct DiscoveredDevice {
 
 enum UiMessage {
     Discovery(Result<Vec<DiscoveredDevice>, String>),
+    RefreshDiscovery,
     ConsoleClosed(Result<(), String>),
 }
 
@@ -259,6 +263,8 @@ pub struct MainView {
     messages: futures_mpsc::UnboundedSender<UiMessage>,
     discovered: Vec<DiscoveredDevice>,
     discovering: bool,
+    connections: SavedConnections,
+    remember_password: bool,
     console_running: bool,
     launch_notice: Option<String>,
     service_managed: bool,
@@ -275,13 +281,35 @@ impl MainView {
         tray: Option<TrayHandle>,
     ) -> Self {
         let service_managed = agent_service_installed();
+        let connections = SavedConnections::load();
+        let initial_address = connections
+            .hosts
+            .first()
+            .map(|host| host.address.clone())
+            .unwrap_or_default();
+        let initial_password = connections
+            .hosts
+            .first()
+            .map(|host| host.password.clone())
+            .unwrap_or_default();
         let address = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("被控端 IP[:端口]，例如 192.168.1.20:47810")
+            let state = InputState::new(window, cx)
+                .placeholder("被控端 IP[:端口]，例如 192.168.1.20:47810");
+            if initial_address.is_empty() {
+                state
+            } else {
+                state.default_value(initial_address)
+            }
         });
         let password = cx.new(|cx| {
-            InputState::new(window, cx)
+            let state = InputState::new(window, cx)
                 .placeholder("连接密码")
-                .masked(true)
+                .masked(true);
+            if initial_password.is_empty() {
+                state
+            } else {
+                state.default_value(initial_password)
+            }
         });
         let agent_config = read_config();
         model.agent_enabled = agent_config.enabled;
@@ -325,6 +353,8 @@ impl MainView {
             messages,
             discovered: Vec::new(),
             discovering: false,
+            connections,
+            remember_password: true,
             console_running: false,
             launch_notice: None,
             service_managed,
@@ -353,6 +383,19 @@ impl MainView {
         }
         start_discovery(view.messages.clone());
         view.discovering = true;
+        let auto_discovery = view.messages.clone();
+        std::thread::Builder::new()
+            .name("hive-discovery-auto".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                if auto_discovery
+                    .unbounded_send(UiMessage::RefreshDiscovery)
+                    .is_err()
+                {
+                    break;
+                }
+            })
+            .ok();
         view._subscriptions.push(cx.subscribe_in(
             &view.address,
             window,
@@ -415,6 +458,12 @@ impl MainView {
                 self.discovering = false;
                 self.launch_notice = Some(format!("发现失败：{error}"));
             }
+            UiMessage::RefreshDiscovery => {
+                if !self.discovering {
+                    self.discovering = true;
+                    start_discovery(self.messages.clone());
+                }
+            }
             UiMessage::ConsoleClosed(result) => {
                 self.console_running = false;
                 self.launch_notice = Some(match result {
@@ -442,13 +491,27 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let address = device.address.clone();
+        let address = normalize_agent_address(&device.address);
         self.address
-            .update(cx, |input, cx| input.set_value(address, window, cx));
-        self.launch_notice = Some(format!(
-            "已选择 {}，请输入连接密码后打开控制台",
-            device.name
-        ));
+            .update(cx, |input, cx| input.set_value(address.clone(), window, cx));
+        let saved = self
+            .connections
+            .password_for(&address)
+            .or_else(|| self.connections.last_password())
+            .map(str::to_owned);
+        if let Some(password) = saved {
+            self.password
+                .update(cx, |input, cx| input.set_value(password, window, cx));
+            self.launch_notice = Some(format!(
+                "已选择 {} 并载入保存的密码，点击“打开控制台”即可",
+                device.name
+            ));
+        } else {
+            self.launch_notice = Some(format!(
+                "已选择 {}，请输入一次连接密码，之后可直接点击连接",
+                device.name
+            ));
+        }
         cx.notify();
     }
 
@@ -470,14 +533,61 @@ impl MainView {
             cx.notify();
             return;
         }
+        let label = self
+            .discovered
+            .iter()
+            .find(|device| normalize_agent_address(&device.address) == address)
+            .map(|device| device.name.clone())
+            .unwrap_or_else(|| address.clone());
+        self.begin_console(address, password, label, cx);
+    }
+
+    fn launch_console_for(
+        &mut self,
+        address: String,
+        password: String,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.console_running {
+            self.launch_notice = Some("控制台已经打开，请切换到控制台窗口".into());
+            cx.notify();
+            return;
+        }
+        let address = normalize_agent_address(&address);
+        self.address
+            .update(cx, |input, cx| input.set_value(address.clone(), window, cx));
+        self.password.update(cx, |input, cx| {
+            input.set_value(password.clone(), window, cx)
+        });
+        self.begin_console(address, password, label, cx);
+    }
+
+    fn begin_console(
+        &mut self,
+        address: String,
+        password: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remember_password {
+            self.connections.remember(&address, &label, &password);
+            self.connections.save();
+        }
         self.console_running = true;
-        self.launch_notice = Some(format!("正在连接 {address}…"));
+        self.launch_notice = Some(format!("正在连接 {label}（{address}）…"));
         let messages = self.messages.clone();
+        let label = if label.trim().is_empty() {
+            address.clone()
+        } else {
+            label
+        };
         std::thread::Builder::new()
             .name("hive-console-ui".into())
             .spawn(move || {
                 let result = hive_console::window::run(Some(ConnectRequest {
-                    label: address.clone(),
+                    label: label.clone(),
                     address,
                     password,
                 }))
@@ -580,11 +690,18 @@ impl MainView {
 
     fn control_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let address_empty = self.address.read(cx).value().trim().is_empty();
-        let password_empty = self.password.read(cx).value().is_empty();
+        let address_value = self.address.read(cx).value().to_string();
+        let password_value = self.password.read(cx).value().to_string();
+        let normalized_address = normalize_agent_address(&address_value);
+        let address_empty = address_value.trim().is_empty();
+        let password_empty = password_value.is_empty();
         let can_connect = !address_empty && !password_empty && !self.console_running;
         let discovering = self.discovering;
         let running = self.console_running;
+        let remember = self.remember_password;
+        let saved_current = !normalized_address.is_empty()
+            && self.connections.password_for(&normalized_address).is_some();
+        let last_saved_password = self.connections.last_password().map(str::to_owned);
 
         let devices = self.discovered.clone();
         let has_devices = !devices.is_empty();
@@ -603,6 +720,26 @@ impl MainView {
                     .as_ref()
                     .map(format_sink_status)
                     .unwrap_or_else(|| "等待 Agent 上报".into());
+                let address = normalize_agent_address(&device.address);
+                let saved = self.connections.password_for(&address).map(str::to_owned);
+                let password = saved
+                    .clone()
+                    .or_else(|| (!password_value.is_empty()).then(|| password_value.clone()))
+                    .or_else(|| last_saved_password.clone());
+                let password_hint = if saved.is_some() {
+                    " · 密码已保存"
+                } else if password.is_some() {
+                    " · 将使用当前密码"
+                } else {
+                    " · 首次需输入密码"
+                };
+                let button_label = if password.is_some() {
+                    "连接"
+                } else {
+                    "选择"
+                };
+                let device_name = device.name.clone();
+                let select_device = device.clone();
 
                 h_flex()
                     .id(("discovered", index))
@@ -623,8 +760,8 @@ impl MainView {
                             )
                             .child(div().text_sm().text_color(theme.muted_foreground).child(
                                 format!(
-                                    "{} · {} · Sink: {}",
-                                    device.address, displays, sink_status
+                                    "{} · {} · Sink: {}{}",
+                                    device.address, displays, sink_status, password_hint
                                 ),
                             )),
                     )
@@ -632,10 +769,20 @@ impl MainView {
                         Button::new(("use-discovered", index))
                             .small()
                             .primary()
-                            .label("使用")
+                            .label(button_label)
                             .disabled(running)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_device(device.clone(), window, cx);
+                                if let Some(password) = password.clone() {
+                                    this.launch_console_for(
+                                        address.clone(),
+                                        password,
+                                        device_name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.select_device(select_device.clone(), window, cx);
+                                }
                             })),
                     )
                     .into_any_element()
@@ -683,7 +830,7 @@ impl MainView {
                                     )
                                     .child(
                                         v_flex()
-                                            .w(px(210.))
+                                            .w(px(290.))
                                             .gap_1()
                                             .child(
                                                 div()
@@ -692,11 +839,54 @@ impl MainView {
                                                     .child("连接密码"),
                                             )
                                             .child(
-                                                Input::new(&self.password)
+                                                h_flex()
                                                     .w_full()
-                                                    .mask_toggle()
-                                                    .disabled(running),
-                                            ),
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        Input::new(&self.password)
+                                                            .flex_1()
+                                                            .mask_toggle()
+                                                            .disabled(running),
+                                                    )
+                                                    .child(
+                                                        Checkbox::new("remember-password")
+                                                            .label("记住密码")
+                                                            .checked(remember)
+                                                            .disabled(running)
+                                                            .on_click(cx.listener(
+                                                                |this, checked: &bool, _, cx| {
+                                                                    this.remember_password = *checked;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(saved_current, |element| {
+                                                element.child(
+                                                    Button::new("forget-saved-password")
+                                                        .small()
+                                                        .ghost()
+                                                        .label("清除已保存密码")
+                                                        .disabled(running)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.connections.forget(&normalized_address);
+                                                                this.connections.save();
+                                                                this.password.update(
+                                                                    cx,
+                                                                    |input, cx| {
+                                                                        input.set_value("", window, cx)
+                                                                    },
+                                                                );
+                                                                this.launch_notice = Some(
+                                                                    "已清除该地址的保存密码".into(),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         Button::new("connect-console")
@@ -1002,17 +1192,17 @@ impl MainView {
                             .child(div().font_weight(FontWeight::MEDIUM).child("默认视频档位"))
                             .child(info_row(
                                 "1 路 / 放大",
-                                "最高 4K · 144 fps · 120 Mbit/s 上限",
+                                "自动：1080p · 30 fps · 3 Mbit/s 上限",
                                 &theme,
                             ))
                             .child(info_row(
                                 "4 宫格预览",
-                                "最高 1280×720 · 60 fps · 24 Mbit/s 上限",
+                                "自动：720p · 30 fps · 3 Mbit/s/路",
                                 &theme,
                             ))
                             .child(info_row(
                                 "9 宫格预览",
-                                "最高 960×540 · 30 fps · 8 Mbit/s 上限",
+                                "自动：540p · 30 fps · 2 Mbit/s/路",
                                 &theme,
                             )),
                     )

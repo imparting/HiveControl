@@ -222,9 +222,9 @@ async fn run_connect_probe(address: String, password: String, frames: u32) -> an
         .await
         .with_context(|| format!("connect to {address}"))?;
     client
-        .set_video_profile(VideoProfile::solo())
+        .set_video_profile(VideoProfile::smooth())
         .await
-        .context("request single-window video profile")?;
+        .context("request smooth LAN video profile")?;
     let total_bytes = std::cell::Cell::new(0u64);
     let keyframes = std::cell::Cell::new(0u32);
     let mut first: Option<hive_video::AssembledFrame> = None;
@@ -368,7 +368,7 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
             data: encoded.data,
         });
     });
-    let capture = CaptureThread::spawn(display.clone(), VideoProfile::solo(), output)
+    let capture = CaptureThread::spawn(display.clone(), VideoProfile::smooth(), output)
         .context("start Windows desktop capture and encoding")?;
     let metadata = capture.metadata();
     let _ = hive_service::logging::append_event(
@@ -400,7 +400,8 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
         video_tx,
         capture.keyframe_callback(),
         capture.profile_callback(),
-    );
+    )
+    .with_rate_callback(capture.rate_callback());
 
     let display_mode = hive_media::resolution::current_mode(&display).unwrap_or(DisplayMode {
         display_id: display.id,
