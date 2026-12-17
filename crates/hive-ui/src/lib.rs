@@ -7,6 +7,6 @@ pub mod tray;
 
 use model::UiModel;
 
-pub fn run(model: UiModel) {
-    view::run(model);
+pub fn run(model: UiModel) -> anyhow::Result<()> {
+    view::run(model)
 }

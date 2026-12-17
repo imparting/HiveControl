@@ -10,6 +10,9 @@ use anyhow::{Context, Result};
 pub const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 pub const LOG_BACKUPS: usize = 5;
 pub const AGENT_LOG_FILE: &str = "agent.log";
+pub const STARTUP_LOG_FILE: &str = "HiveControl.startup.log";
+const STARTUP_LOG_MAX_BYTES: u64 = 1024 * 1024;
+const STARTUP_LOG_BACKUPS: usize = 2;
 
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -25,30 +28,116 @@ pub fn log_dir() -> PathBuf {
     program_data.join("HiveControl").join("logs")
 }
 
+fn fallback_log_dirs() -> Vec<PathBuf> {
+    fallback_log_dirs_from(
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::temp_dir(),
+    )
+}
+
+fn fallback_log_dirs_from(
+    local_app_data: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+    home: Option<PathBuf>,
+    temporary: PathBuf,
+) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    for base in [local_app_data, user_profile, home].into_iter().flatten() {
+        let directory = base.join("HiveControl").join("logs");
+        if !directories.contains(&directory) {
+            directories.push(directory);
+        }
+    }
+    let temporary = temporary.join("HiveControl").join("logs");
+    if !directories.contains(&temporary) {
+        directories.push(temporary);
+    }
+    directories
+}
+
 fn fallback_log_dir() -> PathBuf {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    local.join("HiveControl").join("logs")
+    fallback_log_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| std::env::temp_dir().join("HiveControl").join("logs"))
+}
+
+/// Preferred startup log path: beside the executable so a portable copy leaves
+/// its diagnostics with it. If that directory is read-only, `append_startup_event`
+/// falls back to `%LOCALAPPDATA%`, then `%USERPROFILE%`, then the temp directory.
+pub fn startup_log_path() -> PathBuf {
+    startup_log_dir().join(STARTUP_LOG_FILE)
+}
+
+fn startup_log_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(fallback_log_dir)
+}
+
+/// Appends a launch/diagnostic line beside the executable, then tries
+/// LocalAppData, the user profile directory and finally the temp directory.
+pub fn append_startup_event(level: &str, scope: &str, message: &str) -> Result<()> {
+    let primary = startup_log_dir();
+    let mut failures = Vec::new();
+    match append_event_with_limit(
+        &primary,
+        STARTUP_LOG_FILE,
+        level,
+        scope,
+        message,
+        STARTUP_LOG_MAX_BYTES,
+        STARTUP_LOG_BACKUPS,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(error) => failures.push(format!("{}: {error:#}", primary.display())),
+    }
+
+    for fallback in fallback_log_dirs() {
+        match append_event_with_limit(
+            &fallback,
+            STARTUP_LOG_FILE,
+            level,
+            scope,
+            message,
+            STARTUP_LOG_MAX_BYTES,
+            STARTUP_LOG_BACKUPS,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) => failures.push(format!("{}: {error:#}", fallback.display())),
+        }
+    }
+    anyhow::bail!(
+        "append startup log failed in all candidate directories: {}",
+        failures.join("; ")
+    )
 }
 
 /// Appends one structured line and rotates `file_name` when it exceeds 4 MiB.
 pub fn append_event(file_name: &str, level: &str, scope: &str, message: &str) -> Result<()> {
     let primary = log_dir();
-    match append_event_in(&primary, file_name, level, scope, message) {
-        Ok(()) => Ok(()),
-        Err(primary_error) if std::env::var_os("HIVECONTROL_LOG_DIR").is_none() => {
-            let fallback = fallback_log_dir();
-            append_event_in(&fallback, file_name, level, scope, message).with_context(|| {
-                format!(
-                    "append log in {} (primary {} failed: {primary_error:#})",
-                    fallback.display(),
-                    primary.display()
-                )
-            })
-        }
-        Err(error) => Err(error),
+    if std::env::var_os("HIVECONTROL_LOG_DIR").is_some() {
+        return append_event_in(&primary, file_name, level, scope, message);
     }
+
+    let mut failures = Vec::new();
+    match append_event_in(&primary, file_name, level, scope, message) {
+        Ok(()) => return Ok(()),
+        Err(error) => failures.push(format!("{}: {error:#}", primary.display())),
+    }
+    for fallback in fallback_log_dirs() {
+        match append_event_in(&fallback, file_name, level, scope, message) {
+            Ok(()) => return Ok(()),
+            Err(error) => failures.push(format!("{}: {error:#}", fallback.display())),
+        }
+    }
+    anyhow::bail!(
+        "append log failed in all candidate directories: {}",
+        failures.join("; ")
+    )
 }
 
 pub fn append_event_in(
@@ -212,6 +301,24 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn fallback_order_uses_local_app_data_then_user_profile_then_temp() {
+        let directories = fallback_log_dirs_from(
+            Some(PathBuf::from(r"C:\Local")),
+            Some(PathBuf::from(r"C:\Users\tester")),
+            None,
+            PathBuf::from(r"C:\Temp"),
+        );
+        assert_eq!(
+            directories,
+            vec![
+                PathBuf::from(r"C:\Local\HiveControl\logs"),
+                PathBuf::from(r"C:\Users\tester\HiveControl\logs"),
+                PathBuf::from(r"C:\Temp\HiveControl\logs"),
+            ]
+        );
     }
 
     #[test]

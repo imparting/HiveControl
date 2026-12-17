@@ -75,6 +75,10 @@ shared password; it does not provide end-to-end encryption or confidentiality
 against a network attacker.
 
 - Agent configuration: `%ProgramData%\HiveControl\agent.json`
+- UI startup/diagnostic log: `HiveControl.startup.log` beside the executable.
+  When that directory is not writable it falls back to
+  `%LOCALAPPDATA%\HiveControl\logs`, then `%USERPROFILE%\HiveControl\logs`.
+  Passwords in command-line arguments are redacted.
 - Agent/service logs: `%ProgramData%\HiveControl\logs\agent.log` and
   `service.log` (rolling, 4 MiB per file, 5 backups)
 - Host groups: `%APPDATA%\HiveControl\groups.json`
@@ -133,9 +137,16 @@ machines, run:
 
 The result is `dist\HiveControl-Windows-x64-OneFile.exe`. Double-clicking the
 executable starts the desktop UI; `ui` remains available as an explicit command.
-The pinned KM04 runtime is embedded in this executable and materialized on first
-use under `%LOCALAPPDATA%\HiveControl\runtime` (with a temporary-directory
-fallback).
+Each launch writes `HiveControl.startup.log` beside the executable (falling
+back to `%LOCALAPPDATA%\HiveControl\logs`, then
+`%USERPROFILE%\HiveControl\logs` if read-only) with the launch environment,
+UI/window/tray lifecycle and any fatal error. GPUI's DirectX shaders, the
+application icon, UI assets/themes/translations and the pinned KM04 runtime are
+compiled or embedded into the release executable; target machines do not need
+the Cargo source tree, `fxc.exe`, or a separate `gbild64.dll`. The embedded KM04
+runtime is materialized on first use under `%LOCALAPPDATA%\HiveControl\runtime`
+(with a user-profile/temporary-directory fallback). `HIVECONTROL_KM04_DLL` is
+reserved as an explicit debugging override.
 `tools\package-windows.ps1` invokes `makensis.exe`; pass its path with
 `MAKENSIS_PATH` when it is not on `PATH`.
 

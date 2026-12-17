@@ -24,6 +24,27 @@ try {
         throw 'release executable not found; run without -SkipBuild first'
     }
 
+    # Release GPUI must embed precompiled shader bytes. If debug assertions are
+    # accidentally enabled for gpui-pre-windows, shaders.hlsl is loaded at runtime
+    # from the build machine's Cargo registry and portable copies fail elsewhere.
+    $releaseImageText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($source))
+    foreach ($forbidden in @(
+        'shaders.hlsl',
+        'D3DCompileFromFile',
+        'third_party/km04',
+        'HiveControl\apps\hivecontrol'
+    )) {
+        if ($releaseImageText.Contains($forbidden)) {
+            throw "release executable contains build-machine/source dependency marker: $forbidden"
+        }
+    }
+    if (-not $releaseImageText.Contains('DXBC')) {
+        throw 'release executable is missing embedded compiled DirectX shader data'
+    }
+    if (-not $releaseImageText.Contains('setclientscreenresolution')) {
+        throw 'release executable is missing embedded KM04 runtime data'
+    }
+
     $destination = if ([string]::IsNullOrWhiteSpace($OutputPath)) {
         Join-Path $root 'dist\HiveControl-Windows-x64-OneFile.exe'
     } elseif ([IO.Path]::IsPathRooted($OutputPath)) {

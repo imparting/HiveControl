@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -24,10 +25,148 @@ use hivecontrol::cli::{parse_args, CliCommand};
 use tokio::net::{TcpListener, UdpSocket};
 use uuid::Uuid;
 
-fn main() -> anyhow::Result<()> {
+static UI_MODE: AtomicBool = AtomicBool::new(false);
+
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    initialize_startup_logging(&args);
+    match run(args) {
+        Ok(()) => {
+            let _ = hive_service::logging::append_startup_event(
+                "info",
+                "exit",
+                "HiveControl exited normally",
+            );
+        }
+        Err(error) => {
+            let _ = hive_service::logging::append_startup_event(
+                "error",
+                "fatal",
+                &format!("{error:#}"),
+            );
+            if UI_MODE.load(Ordering::SeqCst) {
+                show_error_dialog("HiveControl 启动失败", &format!("{error:#}"));
+            }
+            eprintln!("HiveControl: {error:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn initialize_startup_logging(args: &[String]) {
+    let ui_mode = args.is_empty() || args.first().is_some_and(|arg| arg == "ui");
+    UI_MODE.store(ui_mode, Ordering::SeqCst);
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = format!("{info}");
+        let _ = hive_service::logging::append_startup_event(
+            "error",
+            "panic",
+            &format!("thread panic: {message}"),
+        );
+        if UI_MODE.load(Ordering::SeqCst) {
+            show_error_dialog("HiveControl 运行异常", &message);
+        }
+        default_hook(info);
+    }));
+
+    let exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "<unavailable>".into());
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "<unavailable>".into());
+    let mode = if args.is_empty() {
+        "ui-auto"
+    } else if ui_mode {
+        "ui"
+    } else {
+        "cli"
+    };
+    let os_env = std::env::var("OS").unwrap_or_else(|_| "<unset>".into());
+    let session = std::env::var("SESSIONNAME").unwrap_or_else(|_| "<unset>".into());
+    let processor = std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_else(|_| "<unset>".into());
+    let detail = format!(
+        "version={} pid={} mode={} target_arch={} target_os={} exe={} cwd={} OS={} SESSIONNAME={} PROCESSOR_ARCHITECTURE={}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        mode,
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        exe,
+        cwd,
+        os_env,
+        session,
+        processor,
+    );
+    let _ = hive_service::logging::append_startup_event("info", "launch", &detail);
+    let _ = hive_service::logging::append_startup_event(
+        "info",
+        "launch",
+        &format!(
+            "args={:?} preferred_log={}",
+            sanitized_args(args),
+            hive_service::logging::startup_log_path().display()
+        ),
+    );
+}
+
+fn sanitized_args(args: &[String]) -> Vec<String> {
+    let mut sanitized = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            sanitized.push("<redacted>".into());
+            redact_next = false;
+            continue;
+        }
+        if arg == "--password" {
+            sanitized.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        sanitized.push(arg.clone());
+    }
+    sanitized
+}
+
+#[cfg(windows)]
+fn show_error_dialog(title: &str, message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let body = format!(
+        r#"{message}
+
+日志文件：{}
+回退目录：%LOCALAPPDATA%\HiveControl\logs\{}
+或 %USERPROFILE%\HiveControl\logs\{}"#,
+        hive_service::logging::startup_log_path().display(),
+        hive_service::logging::STARTUP_LOG_FILE,
+        hive_service::logging::STARTUP_LOG_FILE,
+    );
+    let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let body_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR(body_wide.as_ptr()),
+            PCWSTR(title_wide.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_dialog(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+}
+
+fn run(args: Vec<String>) -> anyhow::Result<()> {
     match parse_args(&args)? {
-        CliCommand::Ui => hive_ui::run(UiModel::demo()),
+        CliCommand::Ui => hive_ui::run(UiModel::demo())?,
         CliCommand::MediaProbe => run_media_probe()?,
         CliCommand::Control { address, password } => {
             let address = normalize_agent_address(&address);
@@ -447,10 +586,17 @@ fn materialize_embedded_km04(directory: &std::path::Path) -> std::io::Result<std
 }
 
 fn embedded_km04_dll() -> Option<std::path::PathBuf> {
-    let mut directories = Vec::with_capacity(2);
+    let mut directories = Vec::with_capacity(3);
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         directories.push(
             std::path::PathBuf::from(local_app_data)
+                .join("HiveControl")
+                .join("runtime"),
+        );
+    }
+    if let Some(user_profile) = std::env::var_os("USERPROFILE") {
+        directories.push(
+            std::path::PathBuf::from(user_profile)
                 .join("HiveControl")
                 .join("runtime"),
         );
@@ -462,21 +608,12 @@ fn embedded_km04_dll() -> Option<std::path::PathBuf> {
 }
 
 fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
+    // The release executable is self-contained: only an explicit debugging
+    // environment variable may override the pinned runtime embedded in the EXE.
     let dll = std::env::var_os("HIVECONTROL_KM04_DLL")
         .map(std::path::PathBuf::from)
         .filter(|path| path.is_file())
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|path| path.parent().map(|dir| dir.join(KM04_DLL_FILE)))
-                .filter(|path| path.is_file())
-        })
-        .or_else(embedded_km04_dll)
-        .or_else(|| {
-            let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../third_party/km04/gbild64.dll");
-            development.is_file().then_some(development)
-        })?;
+        .or_else(embedded_km04_dll)?;
     match WindowsKm04Backend::open(dll, None) {
         Ok(mut backend) => {
             let geometry = DisplayGeometry {
@@ -550,6 +687,27 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_log_redacts_password_arguments() {
+        let args = vec![
+            "agent".to_string(),
+            "--password".to_string(),
+            "secret".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:47810".to_string(),
+        ];
+        assert_eq!(
+            sanitized_args(&args),
+            vec![
+                "agent",
+                "--password",
+                "<redacted>",
+                "--listen",
+                "127.0.0.1:47810"
+            ]
+        );
+    }
 
     #[test]
     fn embedded_km04_runtime_is_materialized_and_repaired() {

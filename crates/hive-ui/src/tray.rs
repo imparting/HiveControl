@@ -52,6 +52,11 @@ impl TrayIcon {
         let tray = match Self::start(main_window) {
             Ok(tray) => tray,
             Err(error) => {
+                let _ = hive_service::logging::append_startup_event(
+                    "error",
+                    "tray",
+                    &format!("tray unavailable: {error:#}"),
+                );
                 eprintln!("HiveControl tray unavailable: {error:#}");
                 window.on_window_should_close(app, |_, app| {
                     app.quit();
@@ -69,6 +74,11 @@ impl TrayIcon {
             }
             false
         });
+        let _ = hive_service::logging::append_startup_event(
+            "info",
+            "tray",
+            "tray icon installed with close-to-tray behavior",
+        );
         Some(tray)
     }
 
@@ -193,6 +203,7 @@ fn take_exit_request() -> bool {
 }
 
 fn request_exit() {
+    let _ = hive_service::logging::append_startup_event("info", "tray", "exit requested");
     EXIT_REQUESTED.store(true, Ordering::SeqCst);
     let raw = MAIN_WINDOW.load(Ordering::SeqCst);
     if raw != 0 {

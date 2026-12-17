@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use futures::channel::mpsc as futures_mpsc;
 use futures::StreamExt;
 use gpui_kit::assets::IconName;
@@ -24,6 +26,10 @@ use crate::theme;
 const WINDOW_SIZE: (f32, f32) = (1220., 780.);
 const SIDEBAR_W: f32 = 172.;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn startup_event(level: &str, event: &str, message: &str) {
+    let _ = hive_service::logging::append_startup_event(level, event, message);
+}
 
 #[cfg(windows)]
 type TrayHandle = crate::tray::TrayIcon;
@@ -175,20 +181,42 @@ fn request_elevated_agent_config(_: &AgentConfigFile) -> anyhow::Result<()> {
     anyhow::bail!("administrator elevation is only implemented on Windows")
 }
 
-pub fn run(model: UiModel) {
+pub fn run(model: UiModel) -> anyhow::Result<()> {
+    startup_event("info", "ui_run", "creating GPUI application");
     let dark = model.dark;
     let app = gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::Explicit);
+    let startup_error = Arc::new(Mutex::new(None::<String>));
+    let run_error = Arc::clone(&startup_error);
+    startup_event("info", "ui_run", "entering GPUI event loop");
     app.run(move |cx| {
+        startup_event("info", "ui_run", "event loop callback entered");
         gpui_kit::init(cx);
+        startup_event("info", "ui_run", "GPUI initialized");
         theme::init(cx);
         theme::apply(dark, cx);
-        open_main_window(model, cx);
+        if let Err(error) = open_main_window(model, cx) {
+            startup_event("error", "ui_run", &format!("{error:#}"));
+            *run_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(format!("{error:#}"));
+            cx.quit();
+        }
     });
+    startup_event("info", "ui_run", "GPUI event loop returned");
+    if let Some(error) = startup_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        anyhow::bail!("open main window: {error}");
+    }
+    Ok(())
 }
 
-fn open_main_window(model: UiModel, cx: &mut App) {
+fn open_main_window(model: UiModel, cx: &mut App) -> anyhow::Result<()> {
+    startup_event("info", "ui_window", "creating main window");
     let bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
     let mut titlebar = TitleBar::title_bar_options();
     titlebar.title = Some("HiveControl".into());
@@ -199,15 +227,15 @@ fn open_main_window(model: UiModel, cx: &mut App) {
         window_min_size: Some(size(px(920.), px(620.))),
         ..base
     };
-    if let Err(error) = gpui_kit::open_window(options, cx, move |window, app| {
+    gpui_kit::open_window(options, cx, move |window, app| {
         #[cfg(windows)]
         let tray = crate::tray::TrayIcon::install(window, app);
         #[cfg(not(windows))]
         let tray = None;
         app.new(|cx| MainView::new(model, window, cx, tray))
-    }) {
-        eprintln!("HiveControl main window: {error:#}");
-    }
+    })?;
+    startup_event("info", "ui_window", "main window opened");
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +285,14 @@ impl MainView {
         });
         let agent_config = read_config();
         model.agent_enabled = agent_config.enabled;
+        startup_event(
+            "info",
+            "agent",
+            &format!(
+                "initial enabled={} service_managed={}",
+                model.agent_enabled, service_managed
+            ),
+        );
         model.agent_sink = if model.agent_enabled {
             "等待本机 Agent 服务上报 Sink 状态".into()
         } else {
@@ -300,9 +336,15 @@ impl MainView {
             match LocalAgent::start() {
                 Ok(agent) => {
                     view.local_agent = Some(agent);
+                    startup_event("info", "agent", "portable local Agent worker started");
                     view.model.agent_sink = "便携模式已启动，等待本机 Agent 上报 Sink 状态".into();
                 }
                 Err(error) => {
+                    startup_event(
+                        "error",
+                        "agent",
+                        &format!("portable local Agent start failed: {error:#}"),
+                    );
                     view.model.agent_enabled = false;
                     view.model.agent_sink = "允许被控已关闭".into();
                     view.model.status_message = format!("启动本机被控失败：{error:#}");
@@ -759,6 +801,7 @@ impl MainView {
                     match LocalAgent::start() {
                         Ok(agent) => {
                             self.local_agent = Some(agent);
+                            startup_event("info", "agent", "portable local Agent worker started");
                             self.model.agent_enabled = true;
                             self.model.agent_sink =
                                 "便携模式已启动，等待本机 Agent 上报 Sink 状态".into();
@@ -766,6 +809,11 @@ impl MainView {
                                 "已启动本机被控（便携模式）；关闭窗口后仍会在托盘运行".into();
                         }
                         Err(error) => {
+                            startup_event(
+                                "error",
+                                "agent",
+                                &format!("portable local Agent start failed: {error:#}"),
+                            );
                             self.model.agent_enabled = false;
                             self.model.agent_sink = "允许被控已关闭".into();
                             self.model.status_message = format!("启动本机被控失败：{error:#}");
@@ -799,6 +847,7 @@ impl MainView {
     fn stop_local_agent(&mut self) {
         if let Some(mut agent) = self.local_agent.take() {
             agent.stop();
+            startup_event("info", "agent", "portable local Agent worker stopped");
         }
     }
     fn agent_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
