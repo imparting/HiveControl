@@ -5,6 +5,11 @@ fn args(values: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn no_arguments_launches_the_ui_for_double_click_startup() {
+    assert_eq!(parse_args(&args(&[])).unwrap(), CliCommand::Ui);
+}
+
+#[test]
 fn parses_self_test_and_agent_commands_without_external_parser() {
     assert_eq!(
         parse_args(&args(&["self-test"])).unwrap(),

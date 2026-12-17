@@ -391,6 +391,76 @@ fn stable_agent_id() -> Uuid {
     }
     Uuid::from_bytes(bytes)
 }
+/// Pinned KM04 SDK runtime embedded so the release EXE is independently
+/// portable. SHA-256: BF4AD1EBE8DDF168369F536663331A3658D9F75834444FAD435729FE1DE889EA
+const EMBEDDED_KM04_DLL: &[u8] = include_bytes!("../../../third_party/km04/gbild64.dll");
+const KM04_DLL_FILE: &str = "gbild64.dll";
+
+fn materialize_embedded_km04(directory: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    std::fs::create_dir_all(directory)?;
+    let destination = directory.join(KM04_DLL_FILE);
+    if std::fs::read(&destination).is_ok_and(|bytes| bytes == EMBEDDED_KM04_DLL) {
+        return Ok(destination);
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = directory.join(format!(
+        "{KM04_DLL_FILE}.{}.{}.tmp",
+        std::process::id(),
+        nonce
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    if let Err(error) = file
+        .write_all(EMBEDDED_KM04_DLL)
+        .and_then(|_| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    drop(file);
+
+    if std::fs::rename(&temporary, &destination).is_ok() {
+        return Ok(destination);
+    }
+    if std::fs::read(&destination).is_ok_and(|bytes| bytes == EMBEDDED_KM04_DLL) {
+        let _ = std::fs::remove_file(&temporary);
+        return Ok(destination);
+    }
+
+    // Windows rename does not replace an existing file. The embedded bytes are
+    // pinned, so replace a stale or corrupt cache entry and retry once.
+    let _ = std::fs::remove_file(&destination);
+    if std::fs::rename(&temporary, &destination).is_ok() {
+        Ok(destination)
+    } else {
+        Ok(temporary)
+    }
+}
+
+fn embedded_km04_dll() -> Option<std::path::PathBuf> {
+    let mut directories = Vec::with_capacity(2);
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        directories.push(
+            std::path::PathBuf::from(local_app_data)
+                .join("HiveControl")
+                .join("runtime"),
+        );
+    }
+    directories.push(std::env::temp_dir().join("HiveControl").join("runtime"));
+    directories
+        .into_iter()
+        .find_map(|directory| materialize_embedded_km04(&directory).ok())
+}
+
 fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
     let dll = std::env::var_os("HIVECONTROL_KM04_DLL")
         .map(std::path::PathBuf::from)
@@ -398,9 +468,10 @@ fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
         .or_else(|| {
             std::env::current_exe()
                 .ok()
-                .and_then(|path| path.parent().map(|dir| dir.join("gbild64.dll")))
+                .and_then(|path| path.parent().map(|dir| dir.join(KM04_DLL_FILE)))
                 .filter(|path| path.is_file())
         })
+        .or_else(embedded_km04_dll)
         .or_else(|| {
             let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../third_party/km04/gbild64.dll");
@@ -474,4 +545,30 @@ fn print_help() {
     println!("  hivecontrol apply-agent-config --request FILE");
     println!("  hivecontrol self-test");
     println!("  hivecontrol agent --listen ADDRESS --password PASSWORD");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_km04_runtime_is_materialized_and_repaired() {
+        let directory =
+            std::env::temp_dir().join(format!("hivecontrol-km04-test-{}", Uuid::new_v4()));
+        let path = materialize_embedded_km04(&directory).expect("materialize embedded KM04 DLL");
+        assert_eq!(&EMBEDDED_KM04_DLL[..2], b"MZ");
+        assert_eq!(
+            std::fs::read(&path).expect("read materialized KM04 DLL"),
+            EMBEDDED_KM04_DLL
+        );
+
+        std::fs::write(&path, b"corrupt").expect("corrupt cached KM04 DLL");
+        let repaired = materialize_embedded_km04(&directory).expect("repair embedded KM04 DLL");
+        assert_eq!(
+            std::fs::read(&repaired).expect("read repaired KM04 DLL"),
+            EMBEDDED_KM04_DLL
+        );
+
+        std::fs::remove_dir_all(directory).expect("remove temporary test directory");
+    }
 }

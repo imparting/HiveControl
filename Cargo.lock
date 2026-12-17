@@ -3432,6 +3432,7 @@ dependencies = [
  "hive-service",
  "hive-session",
  "hive-transport",
+ "raw-window-handle",
  "thiserror 2.0.21",
  "tokio",
  "windows 0.58.0",
@@ -3450,6 +3451,7 @@ name = "hivecontrol"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "hive-clipboard",
  "hive-console",
  "hive-media",

@@ -28,7 +28,7 @@ pub enum CliError {
 
 pub fn parse_args(args: &[String]) -> Result<CliCommand, CliError> {
     let Some(command) = args.first().map(String::as_str) else {
-        return Ok(CliCommand::Help);
+        return Ok(CliCommand::Ui);
     };
     match command {
         "self-test" if args.len() == 1 => Ok(CliCommand::SelfTest),

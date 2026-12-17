@@ -23,6 +23,77 @@ use crate::theme;
 
 const WINDOW_SIZE: (f32, f32) = (1220., 780.);
 const SIDEBAR_W: f32 = 172.;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+type TrayHandle = crate::tray::TrayIcon;
+#[cfg(not(windows))]
+type TrayHandle = ();
+
+struct LocalAgent {
+    child: Option<std::process::Child>,
+}
+
+impl LocalAgent {
+    fn start() -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+
+        let exe = std::env::current_exe().context("resolve current executable")?;
+        let config = hive_service::config::config_path();
+        let mut command = std::process::Command::new(exe);
+        command.arg("session-worker").arg("--config").arg(config);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().context("spawn local Agent worker")?;
+        Ok(Self { child: Some(child) })
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn running(&mut self) -> bool {
+        let status = match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => return false,
+        };
+        match status {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.child = None;
+                false
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+impl Drop for LocalAgent {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(windows)]
+fn agent_service_installed() -> bool {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = std::process::Command::new("sc.exe");
+    command.args(["query", "HiveControlAgent"]);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command.output().is_ok_and(|output| output.status.success())
+}
+
+#[cfg(not(windows))]
+fn agent_service_installed() -> bool {
+    false
+}
 enum SaveOutcome {
     Applied,
     ElevationRequested,
@@ -128,8 +199,12 @@ fn open_main_window(model: UiModel, cx: &mut App) {
         window_min_size: Some(size(px(920.), px(620.))),
         ..base
     };
-    if let Err(error) = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| MainView::new(model, window, cx))
+    if let Err(error) = gpui_kit::open_window(options, cx, move |window, app| {
+        #[cfg(windows)]
+        let tray = crate::tray::TrayIcon::install(window, app);
+        #[cfg(not(windows))]
+        let tray = None;
+        app.new(|cx| MainView::new(model, window, cx, tray))
     }) {
         eprintln!("HiveControl main window: {error:#}");
     }
@@ -158,11 +233,20 @@ pub struct MainView {
     discovering: bool,
     console_running: bool,
     launch_notice: Option<String>,
+    service_managed: bool,
+    local_agent: Option<LocalAgent>,
+    _tray: Option<TrayHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl MainView {
-    fn new(mut model: UiModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        mut model: UiModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        tray: Option<TrayHandle>,
+    ) -> Self {
+        let service_managed = agent_service_installed();
         let address = cx.new(|cx| {
             InputState::new(window, cx).placeholder("被控端 IP[:端口]，例如 192.168.1.20:47810")
         });
@@ -207,8 +291,24 @@ impl MainView {
             discovering: false,
             console_running: false,
             launch_notice: None,
+            service_managed,
+            local_agent: None,
+            _tray: tray,
             _subscriptions: Vec::new(),
         };
+        if view.model.agent_enabled && !view.service_managed {
+            match LocalAgent::start() {
+                Ok(agent) => {
+                    view.local_agent = Some(agent);
+                    view.model.agent_sink = "便携模式已启动，等待本机 Agent 上报 Sink 状态".into();
+                }
+                Err(error) => {
+                    view.model.agent_enabled = false;
+                    view.model.agent_sink = "允许被控已关闭".into();
+                    view.model.status_message = format!("启动本机被控失败：{error:#}");
+                }
+            }
+        }
         start_discovery(view.messages.clone());
         view.discovering = true;
         view._subscriptions.push(cx.subscribe_in(
@@ -233,6 +333,18 @@ impl MainView {
     }
 
     fn on_message(&mut self, message: UiMessage, cx: &mut Context<Self>) {
+        if self.model.agent_enabled
+            && !self.service_managed
+            && self
+                .local_agent
+                .as_mut()
+                .is_some_and(|agent| !agent.running())
+        {
+            self.local_agent = None;
+            self.model.agent_enabled = false;
+            self.model.agent_sink = "本机 Agent 已退出".into();
+            self.model.status_message = "本机被控进程已退出，请查看 Agent 日志后重新开启".into();
+        }
         match message {
             UiMessage::Discovery(Ok(devices)) => {
                 self.discovering = false;
@@ -632,25 +744,62 @@ impl MainView {
             listen: DEFAULT_LISTEN.into(),
             password,
         };
+        let previous_enabled = self.model.agent_enabled;
         let result = save_agent_config(&config);
-        self.model.agent_enabled = match &result {
-            Ok(_) => enabled,
-            Err(_) => !enabled,
-        };
-        self.model.agent_sink = if self.model.agent_enabled {
-            "等待本机 Agent 服务上报 Sink 状态".into()
-        } else {
-            "允许被控已关闭".into()
-        };
-        self.model.status_message = match result {
+        match result {
             Ok(SaveOutcome::Applied) if enabled => {
-                "已保存允许被控配置，后台服务将启动采集工作进程".into()
+                if self.service_managed {
+                    self.stop_local_agent();
+                    self.model.agent_enabled = true;
+                    self.model.agent_sink = "等待本机 Agent 服务上报 Sink 状态".into();
+                    self.model.status_message =
+                        "已保存允许被控配置，后台服务将启动采集工作进程".into();
+                } else {
+                    self.stop_local_agent();
+                    match LocalAgent::start() {
+                        Ok(agent) => {
+                            self.local_agent = Some(agent);
+                            self.model.agent_enabled = true;
+                            self.model.agent_sink =
+                                "便携模式已启动，等待本机 Agent 上报 Sink 状态".into();
+                            self.model.status_message =
+                                "已启动本机被控（便携模式）；关闭窗口后仍会在托盘运行".into();
+                        }
+                        Err(error) => {
+                            self.model.agent_enabled = false;
+                            self.model.agent_sink = "允许被控已关闭".into();
+                            self.model.status_message = format!("启动本机被控失败：{error:#}");
+                        }
+                    }
+                }
             }
-            Ok(SaveOutcome::Applied) => "已关闭允许被控".into(),
-            Ok(SaveOutcome::ElevationRequested) => "已请求管理员权限，请在 UAC 提示中确认".into(),
-            Err(error) => format!("保存被控配置失败：{error:#}"),
-        };
+            Ok(SaveOutcome::Applied) => {
+                self.stop_local_agent();
+                self.model.agent_enabled = false;
+                self.model.agent_sink = "允许被控已关闭".into();
+                self.model.status_message = "已关闭允许被控".into();
+            }
+            Ok(SaveOutcome::ElevationRequested) => {
+                self.model.agent_enabled = enabled;
+                self.model.agent_sink = if enabled {
+                    "等待管理员写入被控配置".into()
+                } else {
+                    "允许被控已关闭".into()
+                };
+                self.model.status_message = "已请求管理员权限，请在 UAC 提示中确认".into();
+            }
+            Err(error) => {
+                self.model.agent_enabled = previous_enabled;
+                self.model.status_message = format!("保存被控配置失败：{error:#}");
+            }
+        }
         cx.notify();
+    }
+
+    fn stop_local_agent(&mut self) {
+        if let Some(mut agent) = self.local_agent.take() {
+            agent.stop();
+        }
     }
     fn agent_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();

@@ -45,9 +45,20 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   selection, live local Sink status and Agent enable/password controls. The
   release binary uses the Windows GUI subsystem so launching the UI does not
   open a console window; debug builds keep the console attached for diagnostics.
-  The Agent control attempts
-  direct write first and requests elevation through UAC when the protected
-  configuration requires administrator access.
+  The Agent control attempts direct write first and requests elevation through
+  UAC when the protected configuration requires administrator access.
+  Double-clicking the executable starts the UI directly when no arguments are
+  supplied.
+- Native Windows tray integration: left-click restores the main window, closing
+  or minimizing hides the UI to the notification area, and the right-click menu
+  can show the window or exit HiveControl cleanly. The application icon is
+  embedded from `apps/hivecontrol/resources/app.ico` and also appears in Explorer
+  and the taskbar.
+- Portable single-file Agent fallback: when the `HiveControlAgent` Windows
+  service is not installed, toggling Agent enablement in the UI starts a local
+  `session-worker` child process from the same executable. It stays active
+  while the UI is in the tray and is terminated when HiveControl exits. On
+  installer-managed systems the UI continues to delegate to the service.
 - A native Win32 control console with 1/4/9 tiles, zoom, policy menu, D3D11
   video rendering, global hotkeys, a native add-Agent dialog, force-takeover
   confirmation, display alignment/rollback, per-device/group targets, clipboard
@@ -89,7 +100,9 @@ elevation before changing the Agent configuration.
 ## Build and run
 
 Requirements: Windows x64, Rust stable (workspace MSRV 1.85), and the Windows
-SDK for full media tooling. Execute from the repository root:
+SDK for full media tooling. The repository statically links the MSVC C runtime,
+so the onefile release does not require the Visual C++ redistributable.
+Execute from the repository root:
 
 ```powershell
 cargo test --workspace --no-fail-fast
@@ -111,6 +124,18 @@ cargo build --release -p hivecontrol
 .\tools\package-windows.ps1 -SkipBuild
 ```
 
+To produce a standalone single-file executable for copying between test
+machines, run:
+
+```powershell
+.\tools\package-onefile.ps1
+```
+
+The result is `dist\HiveControl-Windows-x64-OneFile.exe`. Double-clicking the
+executable starts the desktop UI; `ui` remains available as an explicit command.
+The pinned KM04 runtime is embedded in this executable and materialized on first
+use under `%LOCALAPPDATA%\HiveControl\runtime` (with a temporary-directory
+fallback).
 `tools\package-windows.ps1` invokes `makensis.exe`; pass its path with
 `MAKENSIS_PATH` when it is not on `PATH`.
 
