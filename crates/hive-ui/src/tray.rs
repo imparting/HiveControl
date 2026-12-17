@@ -163,7 +163,7 @@ impl Drop for TrayIcon {
 fn raw_window_hwnd(window: &Window) -> Option<HWND> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(hwnd(handle.hwnd.get() as isize)),
+        RawWindowHandle::Win32(handle) => Some(hwnd(handle.hwnd.get())),
         _ => None,
     }
 }

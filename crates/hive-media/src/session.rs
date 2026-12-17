@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use hive_protocol::video::{negotiate, DisplayMode, NegotiatedVideo, VideoProfile};
@@ -19,11 +19,14 @@ pub struct CaptureSession {
     // Drop the encoder first: it may own a worker and hardware session.
     encoder: Encoder,
     capture: Capture,
+    display: Display,
     display_mode: DisplayMode,
     profile: VideoProfile,
     width: u32,
     height: u32,
     fps: u32,
+    pending_capture_us: Option<u64>,
+    next_frame_at: Instant,
     next_id: Arc<AtomicU32>,
     stats: Arc<EncStats>,
     output: Output,
@@ -39,15 +42,18 @@ impl CaptureSession {
         });
         let com = ComGuard::init();
         let mf = MfGuard::startup().context("start Media Foundation")?;
-        let capture = Capture::new(display).context("start desktop capture")?;
+        let mut capture = Capture::new(display).context("start desktop capture")?;
+        // Desktop Duplication excludes the pointer from the desktop image. Draw
+        // it explicitly so the viewer always sees the remote cursor and its shape.
+        capture.cursor_in_video = true;
         let native = capture.native;
-        let display_mode = DisplayMode {
+        let display_mode = crate::resolution::current_mode(display).unwrap_or(DisplayMode {
             display_id: display.id,
             width: native.0.min(u16::MAX as u32) as u16,
             height: native.1.min(u16::MAX as u32) as u16,
             refresh_hz: 60,
             primary: display.main,
-        };
+        });
         let negotiated = negotiate(profile, &display_mode)
             .context("negotiate capture dimensions from the display mode")?;
         let next_id = Arc::new(AtomicU32::new(0));
@@ -62,11 +68,14 @@ impl CaptureSession {
         Ok(Self {
             encoder,
             capture,
+            display: display.clone(),
             display_mode,
             profile: *profile,
             width: u32::from(negotiated.width),
             height: u32::from(negotiated.height),
             fps: u32::from(negotiated.fps),
+            pending_capture_us: None,
+            next_frame_at: Instant::now(),
             next_id,
             stats,
             output,
@@ -103,8 +112,11 @@ impl CaptureSession {
         self.capture.native
     }
 
-    pub fn request_keyframe(&self) {
+    pub fn request_keyframe(&mut self) {
         self.encoder.request_keyframe();
+        if self.capture.has_image() {
+            self.pending_capture_us = Some(crate::now_us());
+        }
     }
 
     pub fn set_rate(&self, fps: u32, kbps: u32) {
@@ -115,6 +127,7 @@ impl CaptureSession {
     /// device and output callback. The previous encoder stays active until the new
     /// one has been created successfully.
     pub fn set_profile(&mut self, profile: VideoProfile) -> Result<()> {
+        self.refresh_display_mode();
         let negotiated = negotiate(&profile, &self.display_mode)
             .context("negotiate replacement capture profile")?;
         let encoder = build_encoder(
@@ -129,21 +142,60 @@ impl CaptureSession {
         self.width = u32::from(negotiated.width);
         self.height = u32::from(negotiated.height);
         self.fps = u32::from(negotiated.fps);
-        self.encoder.request_keyframe();
+        self.pending_capture_us = None;
+        self.next_frame_at = Instant::now();
+        self.request_keyframe();
         Ok(())
     }
 
-    /// Acquires the newest desktop image and submits it to the encoder when one is ready.
+    fn refresh_display_mode(&mut self) {
+        if let Ok(mode) = crate::resolution::current_mode(&self.display) {
+            self.display_mode = mode;
+        } else {
+            self.display_mode.width = self.capture.native.0.min(u16::MAX as u32) as u16;
+            self.display_mode.height = self.capture.native.1.min(u16::MAX as u32) as u16;
+        }
+    }
+
+    /// Polls capture/pointer state, then submits at most one picture at the
+    /// negotiated frame rate. The encoder never sees a stale queue: a newer
+    /// desktop picture simply replaces the pending one before its due time.
     pub fn tick(&mut self, timeout_ms: u32) -> Result<Option<u64>> {
-        let Some(capture_us) = self.capture.acquire(timeout_ms)? else {
+        let interval = Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1)));
+        // Match uulan's video loop: when no picture is pending, poll with a
+        // short timeout instead of spinning on an already-due next-frame time;
+        // when a picture is pending, wait only until it is due (or the encoder
+        // gets a short chance to become ready).
+        let wait_ms = match self.pending_capture_us {
+            Some(_) => self
+                .next_frame_at
+                .saturating_duration_since(Instant::now())
+                .as_micros()
+                .div_ceil(1000)
+                .min(16)
+                .min(u128::from(timeout_ms)) as u32,
+            None => timeout_ms.min(16),
+        };
+        if let Some(capture_us) = self.capture.acquire(wait_ms)? {
+            self.pending_capture_us = Some(capture_us);
+        } else if self.pending_capture_us.is_none()
+            && self.capture.has_image()
+            && self.capture.pointer_moved()
+        {
+            // A moving cursor over a still desktop must still produce frames.
+            self.pending_capture_us = Some(crate::now_us());
+        }
+
+        let Some(capture_us) = self.pending_capture_us else {
             return Ok(None);
         };
-        if !self.capture.has_image() {
+        if Instant::now() < self.next_frame_at {
             return Ok(None);
         }
-        if !self.encoder.wait_ready(Duration::from_millis(100)) {
+        if !self.encoder.wait_ready(Duration::from_millis(2)) {
             return Ok(None);
         }
+        let started = Instant::now();
         let software = self.capture.software;
         if software {
             let nv12 = self.capture.convert_cpu(self.width, self.height)?;
@@ -152,6 +204,9 @@ impl CaptureSession {
             let texture = self.capture.convert(self.width, self.height, false)?;
             self.encoder.submit(&texture, capture_us)?;
         }
+        self.pending_capture_us = None;
+        let slack = (interval / 8).min(Duration::from_millis(2));
+        self.next_frame_at = started + interval - slack;
         Ok(Some(capture_us))
     }
 

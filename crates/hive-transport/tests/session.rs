@@ -213,7 +213,7 @@ async fn video_profile_command_returns_the_negotiated_stream_shape() {
             negotiated.fps,
             negotiated.max_kbps
         ),
-        (640, 360, 30, 4_000)
+        (960, 540, 30, 3_000)
     );
     server.abort();
 }

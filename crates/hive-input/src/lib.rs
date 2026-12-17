@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 use hive_protocol::input::{InputEvent, MouseButton};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -14,12 +14,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
+    UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED,
     LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
+
+const WM_HIVE_SYNC_MOUSE: u32 = WM_APP + 0x31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureRect {
@@ -37,10 +39,6 @@ impl CaptureRect {
             right,
             bottom,
         }
-    }
-
-    fn normalized(&self, x: i32, y: i32) -> (u16, u16) {
-        normalize_point(*self, x, y)
     }
 }
 
@@ -262,6 +260,7 @@ pub enum HostInputEvent {
 struct CaptureConfig {
     rect: CaptureRect,
     mode: CaptureMode,
+    global_mouse: bool,
 }
 
 struct HookState {
@@ -276,10 +275,6 @@ struct HookState {
 impl HookState {
     fn mode(&self) -> CaptureMode {
         self.config.lock().unwrap().mode
-    }
-
-    fn normalized_mouse(&self, x: i32, y: i32) -> (u16, u16) {
-        self.config.lock().unwrap().rect.normalized(x, y)
     }
 
     fn on_keyboard(&mut self, wparam: WPARAM, event: &KBDLLHOOKSTRUCT) -> bool {
@@ -340,13 +335,20 @@ impl HookState {
         self.mode() == CaptureMode::Exclusive
     }
 
+    /// Whole-desktop mouse mirroring for GlobalBroadcast modes. Normal
+    /// focused/targeted modes use the video child's WM_MOUSE* messages
+    /// directly, so this hook is only installed while needed.
     fn on_mouse(&mut self, wparam: WPARAM, event: &MSLLHOOKSTRUCT) -> bool {
-        if event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
+        let (enabled, rect, mode) = {
+            let config = self.config.lock().unwrap();
+            (config.global_mouse, config.rect, config.mode)
+        };
+        if !enabled || event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
             return false;
         }
-        let (x, y) = self.normalized_mouse(event.pt.x, event.pt.y);
+        let (x, y) = normalize_point(rect, event.pt.x, event.pt.y);
         let message = wparam.0 as u32;
-        let event = match message {
+        let input = match message {
             WM_MOUSEMOVE => InputEvent::MouseAbsolute { x, y },
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -385,8 +387,8 @@ impl HookState {
             },
             _ => return false,
         };
-        let _ = self.events.send(HostInputEvent::Input(event));
-        self.mode() == CaptureMode::Exclusive
+        let _ = self.events.send(HostInputEvent::Input(input));
+        mode == CaptureMode::Exclusive
     }
 }
 
@@ -461,7 +463,11 @@ pub struct HostInputCapture {
 
 impl HostInputCapture {
     pub fn start(rect: CaptureRect, mode: CaptureMode) -> Result<Self> {
-        let config = Arc::new(Mutex::new(CaptureConfig { rect, mode }));
+        let config = Arc::new(Mutex::new(CaptureConfig {
+            rect,
+            mode,
+            global_mouse: false,
+        }));
         let (events, receiver) = mpsc::channel();
         let (ready, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
         let thread_config = Arc::clone(&config);
@@ -492,6 +498,24 @@ impl HostInputCapture {
     pub fn mode(&self) -> CaptureMode {
         self.config.lock().unwrap().mode
     }
+
+    /// Enables/disables the global low-level mouse hook. The hook thread
+    /// installs or removes WH_MOUSE_LL on demand, so ordinary focused remote
+    /// control pays no global mouse-hook latency.
+    pub fn set_global_mouse(&self, enabled: bool) {
+        let changed = {
+            let mut config = self.config.lock().unwrap();
+            let changed = config.global_mouse != enabled;
+            config.global_mouse = enabled;
+            changed
+        };
+        if changed {
+            unsafe {
+                let _ =
+                    PostThreadMessageW(self.thread_id, WM_HIVE_SYNC_MOUSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 impl Drop for HostInputCapture {
@@ -518,7 +542,7 @@ fn run_hooks(
     HOOK_STATE.with(|cell| {
         *cell.borrow_mut() = Some(HookState {
             events,
-            config,
+            config: Arc::clone(&config),
             pressed: HashSet::new(),
             modifiers: 0,
             swallowed_hotkeys: Vec::new(),
@@ -536,18 +560,9 @@ fn run_hooks(
             return;
         }
     };
-    let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0) };
-    let mouse = match mouse {
-        Ok(hook) => hook,
-        Err(error) => {
-            unsafe {
-                let _ = UnhookWindowsHookEx(keyboard);
-            }
-            let _ = ready.send(Err(format!("install mouse hook: {error}")));
-            clear_hooks();
-            return;
-        }
-    };
+    let mut mouse = None;
+    let mouse_enabled = config.lock().unwrap().global_mouse;
+    sync_mouse_hook(mouse_enabled, &mut mouse, module);
 
     let mut message = MSG::default();
     unsafe {
@@ -556,11 +571,30 @@ fn run_hooks(
     let thread_id = unsafe { GetCurrentThreadId() };
     let _ = ready.send(Ok(thread_id));
     unsafe {
-        while GetMessageW(&mut message, None, 0, 0).0 > 0 {}
-        let _ = UnhookWindowsHookEx(mouse);
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.message == WM_HIVE_SYNC_MOUSE {
+                let enabled = config.lock().unwrap().global_mouse;
+                sync_mouse_hook(enabled, &mut mouse, module);
+            }
+        }
+        if let Some(hook) = mouse.take() {
+            let _ = UnhookWindowsHookEx(hook);
+        }
         let _ = UnhookWindowsHookEx(keyboard);
     }
     clear_hooks();
+}
+
+fn sync_mouse_hook(enabled: bool, hook: &mut Option<HHOOK>, module: HMODULE) {
+    if enabled {
+        if hook.is_none() {
+            *hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0).ok() };
+        }
+    } else if let Some(existing) = hook.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(existing);
+        }
+    }
 }
 
 fn clear_hooks() {

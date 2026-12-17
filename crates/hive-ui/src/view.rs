@@ -1002,17 +1002,17 @@ impl MainView {
                             .child(div().font_weight(FontWeight::MEDIUM).child("默认视频档位"))
                             .child(info_row(
                                 "1 路 / 放大",
-                                "1920×1080 · 60 fps · 20 Mbit/s 上限",
+                                "最高 4K · 144 fps · 120 Mbit/s 上限",
                                 &theme,
                             ))
                             .child(info_row(
                                 "4 宫格预览",
-                                "960×540 · 30 fps · 8 Mbit/s 上限",
+                                "最高 1280×720 · 60 fps · 24 Mbit/s 上限",
                                 &theme,
                             ))
                             .child(info_row(
                                 "9 宫格预览",
-                                "640×360 · 30 fps · 4 Mbit/s 上限",
+                                "最高 960×540 · 30 fps · 8 Mbit/s 上限",
                                 &theme,
                             )),
                     )

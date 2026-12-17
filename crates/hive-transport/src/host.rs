@@ -41,6 +41,7 @@ pub struct HostPool {
     policy: HostPolicy,
     gate: InputGate,
     sessions: BTreeMap<SessionId, SessionHandle>,
+    video_profile_override: Option<VideoProfile>,
     machine_role: Option<Arc<dyn MachineRoleLock>>,
     host_role_guard: Option<RoleGuard>,
 }
@@ -51,6 +52,7 @@ impl HostPool {
             policy: HostPolicy::new(),
             gate: InputGate::new(),
             sessions: BTreeMap::new(),
+            video_profile_override: None,
             machine_role: None,
             host_role_guard: None,
         }
@@ -94,11 +96,25 @@ impl HostPool {
         password: &str,
         force: bool,
     ) -> Result<SessionId, PoolError> {
-        if self.policy.ordered_sessions().len() >= self.policy.layout().capacity() {
-            return Err(PolicyError::LayoutFull {
-                capacity: self.policy.layout().capacity(),
-            }
-            .into());
+        let connected = self.policy.ordered_sessions().len();
+        let needed = connected + 1;
+        if needed > self.policy.layout().capacity() {
+            // A single stream should fill the console. Grow the layout before
+            // admitting another session so a default 1-tile console can still
+            // connect the next Agent without requiring a manual layout change.
+            let expanded = if needed <= Layout::One.capacity() {
+                Layout::One
+            } else if needed <= Layout::Four.capacity() {
+                Layout::Four
+            } else if needed <= Layout::Nine.capacity() {
+                Layout::Nine
+            } else {
+                return Err(PolicyError::LayoutFull {
+                    capacity: Layout::Nine.capacity(),
+                }
+                .into());
+            };
+            self.policy.set_layout(expanded)?;
         }
         if self.sessions.is_empty() && self.host_role_guard.is_none() {
             if let Some(role) = &self.machine_role {
@@ -131,7 +147,7 @@ impl HostPool {
         let session_id = SessionId::new();
         self.policy
             .add_session(session_id, agent_id, label.clone(), display)?;
-        let desired_profile = self.policy.video_profile_for(session_id)?;
+        let desired_profile = self.desired_video_profile(session_id, self.sessions.len() + 1)?;
         let negotiated_video = match client.set_video_profile(desired_profile).await {
             Ok(negotiated) => negotiated,
             Err(error) => {
@@ -150,6 +166,14 @@ impl HostPool {
                 negotiated_video,
             },
         );
+        // A new grid member can lower the quality target for every existing
+        // session (1 -> 4 -> 9). Negotiate those changes before exposing the
+        // new session to the UI.
+        if let Err(error) = self.sync_video_profiles().await {
+            self.sessions.remove(&session_id);
+            let _ = self.policy.remove_session(session_id);
+            return Err(error);
+        }
         if let Err(error) = self.apply_current_plan().await {
             self.sessions.remove(&session_id);
             let _ = self.policy.remove_session(session_id);
@@ -172,6 +196,10 @@ impl HostPool {
         drop(handle);
         self.policy.remove_session(session_id)?;
         let result = self.apply_current_plan().await;
+        // Fewer remote streams can move back up to a sharper profile. A
+        // renegotiation failure must not keep an already removed session in
+        // the UI, so apply the disconnect result and keep the best effort.
+        let _ = self.sync_video_profiles().await;
         if self.sessions.is_empty() {
             self.host_role_guard = None;
         }
@@ -245,7 +273,34 @@ impl HostPool {
     }
 
     pub fn video_profile_for(&self, session_id: SessionId) -> Result<VideoProfile, PolicyError> {
-        self.policy.video_profile_for(session_id)
+        self.desired_video_profile(session_id, self.sessions.len().max(1))
+    }
+
+    pub async fn set_video_profile_override(
+        &mut self,
+        profile: Option<VideoProfile>,
+    ) -> Result<(), PoolError> {
+        self.video_profile_override = profile;
+        self.sync_video_profiles().await
+    }
+
+    fn desired_video_profile(
+        &self,
+        session_id: SessionId,
+        connected_count: usize,
+    ) -> Result<VideoProfile, PolicyError> {
+        // Validates that the session exists before applying automatic policy.
+        let _automatic = self.policy.video_profile_for(session_id)?;
+        if let Some(profile) = self.video_profile_override {
+            return Ok(profile);
+        }
+        if self.policy.zoomed() == Some(session_id) || connected_count <= 1 {
+            Ok(VideoProfile::solo())
+        } else if connected_count <= 4 {
+            Ok(VideoProfile::grid4())
+        } else {
+            Ok(VideoProfile::grid9())
+        }
     }
 
     pub fn negotiated_video(&self, session_id: SessionId) -> Option<NegotiatedVideo> {
@@ -337,6 +392,7 @@ impl HostPool {
             .ok_or(PoolError::UnknownSession)?;
         let result = handle.client.set_display_mode(mode).await?;
         self.update_display(session_id, result.1).await?;
+        self.reapply_video_profile(session_id).await?;
         Ok(result)
     }
 
@@ -358,6 +414,7 @@ impl HostPool {
             .ok_or(PoolError::UnknownSession)?;
         let current = handle.client.rollback_display_mode().await?;
         self.update_display(session_id, current).await?;
+        self.reapply_video_profile(session_id).await?;
         Ok(current)
     }
     pub async fn set_sink(
@@ -396,10 +453,23 @@ impl HostPool {
         &self.gate
     }
 
+    async fn reapply_video_profile(&mut self, session_id: SessionId) -> Result<(), PoolError> {
+        let desired = self.desired_video_profile(session_id, self.sessions.len().max(1))?;
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        let negotiated = handle.client.set_video_profile(desired).await?;
+        handle.desired_profile = desired;
+        handle.negotiated_video = negotiated;
+        Ok(())
+    }
+
     async fn sync_video_profiles(&mut self) -> Result<(), PoolError> {
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let connected_count = ids.len().max(1);
         for session_id in ids {
-            let desired = self.policy.video_profile_for(session_id)?;
+            let desired = self.desired_video_profile(session_id, connected_count)?;
             let handle = self.sessions.get_mut(&session_id).unwrap();
             if handle.desired_profile != desired {
                 let negotiated = handle.client.set_video_profile(desired).await?;

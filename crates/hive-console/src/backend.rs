@@ -1,7 +1,7 @@
 use hive_protocol::control::ControlReject;
 use hive_protocol::input::InputEvent;
 use hive_protocol::sink::{SinkSelection, SinkStatus};
-use hive_protocol::video::DisplayMode;
+use hive_protocol::video::{DisplayMode, VideoProfile};
 use hive_protocol::{AgentId, SessionId};
 use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
@@ -52,6 +52,7 @@ pub enum ConsoleCommand {
         session: SessionId,
         selection: SinkSelection,
     },
+    SetVideoProfile(Option<VideoProfile>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,6 +370,12 @@ async fn handle_command(
                 Ok(status) => {
                     send_event(events, notify, ConsoleEvent::SinkStatus { session, status })
                 }
+                Err(error) => send_event(events, notify, ConsoleEvent::Error(error.to_string())),
+            }
+        }
+        ConsoleCommand::SetVideoProfile(profile) => {
+            match pool.set_video_profile_override(profile).await {
+                Ok(()) => emit_policy(pool, events, notify),
                 Err(error) => send_event(events, notify, ConsoleEvent::Error(error.to_string())),
             }
         }

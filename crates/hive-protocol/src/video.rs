@@ -19,16 +19,28 @@ pub struct VideoProfile {
 }
 
 impl VideoProfile {
+    /// One focused stream: keep the native panel up to 4K and high refresh.
     pub const fn solo() -> Self {
         Self {
-            max_width: 1920,
-            max_height: 1080,
-            max_fps: 60,
-            max_kbps: 20_000,
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 144,
+            max_kbps: 120_000,
         }
     }
 
+    /// Four previews: clear enough to read while keeping aggregate LAN load sane.
     pub const fn grid4() -> Self {
+        Self {
+            max_width: 1280,
+            max_height: 720,
+            max_fps: 60,
+            max_kbps: 24_000,
+        }
+    }
+
+    /// Nine previews: compact thumbnails, not the default for one session.
+    pub const fn grid9() -> Self {
         Self {
             max_width: 960,
             max_height: 540,
@@ -37,12 +49,34 @@ impl VideoProfile {
         }
     }
 
-    pub const fn grid9() -> Self {
+    pub const fn native() -> Self {
+        Self::solo()
+    }
+
+    pub const fn qhd() -> Self {
         Self {
-            max_width: 640,
-            max_height: 360,
-            max_fps: 30,
-            max_kbps: 4_000,
+            max_width: 2560,
+            max_height: 1440,
+            max_fps: 120,
+            max_kbps: 80_000,
+        }
+    }
+
+    pub const fn full_hd() -> Self {
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            max_kbps: 20_000,
+        }
+    }
+
+    pub const fn hd() -> Self {
+        Self {
+            max_width: 1280,
+            max_height: 720,
+            max_fps: 60,
+            max_kbps: 10_000,
         }
     }
 }
@@ -96,12 +130,25 @@ pub fn negotiate(
         (width, max_height)
     };
 
+    let fps = profile.max_fps.min(display.refresh_hz);
     Ok(NegotiatedVideo {
         width,
         height,
-        fps: profile.max_fps.min(display.refresh_hz),
-        max_kbps: profile.max_kbps,
+        fps,
+        // uulan's default "Ultra" screen-content quality model: 0.15 bits per
+        // pixel per frame, a 3 Mbit/s floor, and the selected profile as a cap.
+        // This scales bitrate with resolution and refresh instead of forcing a
+        // large CBR target into a small or low-rate preview.
+        max_kbps: target_kbps(width, height, fps, profile.max_kbps),
     })
+}
+
+fn target_kbps(width: u16, height: u16, fps: u16, cap_kbps: u32) -> u32 {
+    let pixels_per_second = u64::from(width) * u64::from(height) * u64::from(fps);
+    // 0.15 bpp = 3 / 20_000 when expressed in kbit/s.
+    let desired =
+        (pixels_per_second.saturating_mul(3) / 20_000).clamp(3_000, u64::from(cap_kbps).max(3_000));
+    desired.min(u64::from(cap_kbps)) as u32
 }
 
 fn even_down(value: u16) -> u16 {

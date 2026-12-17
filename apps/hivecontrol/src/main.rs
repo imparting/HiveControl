@@ -300,7 +300,7 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
             data: encoded.data,
         });
     });
-    let capture = CaptureThread::spawn(display.clone(), VideoProfile::grid9(), output)
+    let capture = CaptureThread::spawn(display.clone(), VideoProfile::solo(), output)
         .context("start Windows desktop capture and encoding")?;
     let metadata = capture.metadata();
     let _ = hive_service::logging::append_event(
@@ -334,13 +334,13 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
         capture.profile_callback(),
     );
 
-    let display_mode = DisplayMode {
+    let display_mode = hive_media::resolution::current_mode(&display).unwrap_or(DisplayMode {
         display_id: display.id,
         width: display.width().min(u16::MAX as u32) as u16,
         height: display.height().min(u16::MAX as u32) as u16,
         refresh_hz: 60,
         primary: display.main,
-    };
+    });
     let mut announcement = DiscoveryReply {
         version: DISCOVERY_VERSION,
         tcp_port: tcp.port(),

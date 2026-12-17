@@ -5,24 +5,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use hive_input::{CaptureMode, CaptureRect, HostHotkey, HostInputCapture, HostInputEvent};
 use hive_media::session::DisplaySession;
+use hive_protocol::input::InputEvent;
 use hive_protocol::sink::{SinkSelection, SinkStatus};
+use hive_protocol::video::VideoProfile;
 use hive_protocol::SessionId;
 use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
 use hive_transport::client::normalize_agent_address;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, GetSysColorBrush, InvalidateRect,
-    SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, COLOR_WINDOW, DEFAULT_GUI_FONT,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HGDIOBJ, PAINTSTRUCT,
-    TRANSPARENT,
+    BeginPaint, ClientToScreen, DrawTextW, EndPaint, FillRect, GetStockObject, GetSysColorBrush,
+    InvalidateRect, SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, COLOR_WINDOW,
+    DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH,
+    HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::backend::{
@@ -49,6 +57,7 @@ const ID_GLOBAL_MIRROR: usize = 2003;
 const ID_GLOBAL_EXCLUSIVE: usize = 2004;
 const ID_PAUSE: usize = 2005;
 const ID_RELEASE_ALL: usize = 2006;
+const ID_MOUSE_RELATIVE: usize = 2100;
 const ID_ZOOM: usize = 3001;
 const ID_CLEAR_ZOOM: usize = 3002;
 const ID_SINK_SOFTWARE: usize = 4001;
@@ -64,6 +73,12 @@ const ID_DEVICE_TARGET: usize = 5007;
 const ID_ALIGN_DISPLAYS: usize = 6001;
 const ID_CONFIRM_ALIGNMENT: usize = 6002;
 const ID_ROLLBACK_ALIGNMENT: usize = 6003;
+const ID_VIDEO_AUTO: usize = 6101;
+const ID_VIDEO_NATIVE: usize = 6102;
+const ID_VIDEO_QHD: usize = 6103;
+const ID_VIDEO_FHD: usize = 6104;
+const ID_VIDEO_HD: usize = 6105;
+const ID_VIDEO_PREVIEW: usize = 6106;
 const ID_FORCE_TAKEOVER: usize = 7001;
 const ID_CONNECT_AGENT: usize = 7002;
 
@@ -111,6 +126,11 @@ pub struct ConsoleState {
     alignment_notice: Option<String>,
     occupied_request: Option<ConnectRequest>,
     connect_dialog: Option<HWND>,
+    relative_mouse: bool,
+    mouse_buttons: u8,
+    captured_tile: Option<HWND>,
+    pending_mouse: Option<InputEvent>,
+    last_pointer: Option<(SessionId, u16, u16)>,
 }
 
 pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
@@ -175,7 +195,7 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         by_control_id: HashMap::new(),
         next_control_id: 1,
         order: Vec::new(),
-        layout: Layout::Nine,
+        layout: Layout::One,
         mode: InputMode::Paused,
         focused: None,
         zoomed: None,
@@ -188,11 +208,16 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         alignment_notice: None,
         occupied_request: None,
         connect_dialog: None,
+        relative_mouse: false,
+        mouse_buttons: 0,
+        captured_tile: None,
+        pending_mouse: None,
+        last_pointer: None,
     });
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let _ = PostMessageW(hwnd, WM_APP_BACKEND, WPARAM(0), LPARAM(0));
-        SetTimer(hwnd, TIMER_INPUT, 10, None);
+        SetTimer(hwnd, TIMER_INPUT, 5, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
 
@@ -292,6 +317,7 @@ fn install_menu(hwnd: HWND) -> Result<()> {
         let replay = CreatePopupMenu()?;
         let groups = CreatePopupMenu()?;
         let resolution = CreatePopupMenu()?;
+        let quality = CreatePopupMenu()?;
         let connection = CreatePopupMenu()?;
         for (id, label) in [
             (ID_LAYOUT_1, "1 路"),
@@ -307,6 +333,7 @@ fn install_menu(hwnd: HWND) -> Result<()> {
             (ID_GLOBAL_EXCLUSIVE, "全局广播 · 独占捕获"),
             (ID_PAUSE, "暂停 / 恢复"),
             (ID_RELEASE_ALL, "释放全部按键"),
+            (ID_MOUSE_RELATIVE, "鼠标锁定 / 相对模式"),
         ] {
             AppendMenuW(policy, MF_STRING, id, &HSTRING::from(label))?;
         }
@@ -320,7 +347,18 @@ fn install_menu(hwnd: HWND) -> Result<()> {
         ] {
             AppendMenuW(replay, MF_STRING, id, &HSTRING::from(label))?;
         }
+        for (id, label) in [
+            (ID_VIDEO_AUTO, "自动（按会话数）"),
+            (ID_VIDEO_NATIVE, "原生 / 4K · 最高 144 fps"),
+            (ID_VIDEO_QHD, "2K · 最高 120 fps"),
+            (ID_VIDEO_FHD, "1080p · 最高 60 fps"),
+            (ID_VIDEO_HD, "720p · 最高 60 fps"),
+            (ID_VIDEO_PREVIEW, "流畅预览 · 960×540 · 30 fps"),
+        ] {
+            AppendMenuW(quality, MF_STRING, id, &HSTRING::from(label))?;
+        }
         AppendMenuW(menu, MF_POPUP, layout.0 as usize, &HSTRING::from("布局"))?;
+        AppendMenuW(menu, MF_POPUP, quality.0 as usize, &HSTRING::from("画质"))?;
         AppendMenuW(menu, MF_POPUP, policy.0 as usize, &HSTRING::from("策略"))?;
         AppendMenuW(menu, MF_POPUP, view.0 as usize, &HSTRING::from("视图"))?;
         for (id, label) in [
@@ -536,6 +574,21 @@ impl ConsoleState {
         if self.focused.is_none() {
             self.focused = Some(self.tiles.keys().next().copied().unwrap());
         }
+        let desired_layout = if self.tiles.len() == 1 {
+            Some(Layout::One)
+        } else if self.layout.capacity() < self.tiles.len() {
+            Some(if self.tiles.len() <= 4 {
+                Layout::Four
+            } else {
+                Layout::Nine
+            })
+        } else {
+            None
+        };
+        if let Some(layout) = desired_layout {
+            self.layout = layout;
+            let _ = self.backend.send(ConsoleCommand::SetLayout(layout));
+        }
         self.refresh_tile_status(session);
         self.layout_tiles();
         self.update_title();
@@ -592,6 +645,10 @@ impl ConsoleState {
         }
         if self.zoomed == Some(session) {
             self.zoomed = None;
+        }
+        if self.tiles.len() == 1 && self.layout != Layout::One {
+            self.layout = Layout::One;
+            let _ = self.backend.send(ConsoleCommand::SetLayout(Layout::One));
         }
         self.sink_status.remove(&session);
         self.video_stats.remove(&session);
@@ -740,6 +797,7 @@ impl ConsoleState {
             self.focused = Some(session);
             self.backend.send(ConsoleCommand::Focus(session)).ok();
             self.update_input_rect();
+            self.sync_input_capture();
             self.update_title();
         }
     }
@@ -748,24 +806,367 @@ impl ConsoleState {
         let rect = if self.mode == InputMode::GlobalBroadcast {
             self.primary_rect
         } else if let Some(session) = self.focused {
-            self.tiles.get(&session).map_or(self.primary_rect, |tile| {
-                let mut rect = RECT::default();
-                unsafe {
-                    let _ = GetWindowRect(tile.hwnd, &mut rect);
-                }
-                CaptureRect::new(rect.left, rect.top, rect.right, rect.bottom)
-            })
+            self.tiles
+                .get(&session)
+                .map(tile_input_rect)
+                .unwrap_or(self.primary_rect)
         } else {
             self.primary_rect
         };
         self.input.set_rect(rect);
     }
 
+    fn dispatch_input(&mut self, event: InputEvent) {
+        if self.should_forward_input() {
+            let _ = self.backend.send(ConsoleCommand::DispatchInput(event));
+        }
+    }
+
+    fn flush_pending_motion(&mut self, pending: &mut Option<InputEvent>) {
+        if let Some(event) = pending.take() {
+            self.dispatch_input(event);
+        }
+    }
+
+    fn queue_motion(&mut self, motion: InputEvent) {
+        let previous = self.pending_mouse.take();
+        self.pending_mouse = match (previous, motion) {
+            (Some(InputEvent::MouseAbsolute { .. }), next @ InputEvent::MouseAbsolute { .. }) => {
+                Some(next)
+            }
+            (
+                Some(InputEvent::MouseRelative { dx, dy }),
+                InputEvent::MouseRelative { dx: nx, dy: ny },
+            ) => Some(InputEvent::MouseRelative {
+                dx: dx.saturating_add(nx),
+                dy: dy.saturating_add(ny),
+            }),
+            (Some(previous), next) => {
+                self.dispatch_input(previous);
+                Some(next)
+            }
+            (None, next) => Some(next),
+        };
+    }
+
+    fn flush_queued_motion(&mut self) {
+        if let Some(event) = self.pending_mouse.take() {
+            self.dispatch_input(event);
+        }
+    }
+
+    fn mouse_area_rect(&self) -> RECT {
+        if let Some(tile) = self.focused.and_then(|session| self.tiles.get(&session)) {
+            let rect = tile_input_rect(tile);
+            return RECT {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+        }
+        unsafe {
+            let mut rect = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut rect);
+            let mut top_left = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let mut bottom_right = POINT {
+                x: rect.right,
+                y: rect.bottom,
+            };
+            let _ = ClientToScreen(self.hwnd, &mut top_left);
+            let _ = ClientToScreen(self.hwnd, &mut bottom_right);
+            RECT {
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            }
+        }
+    }
+
+    fn sync_input_capture(&mut self) {
+        let foreground =
+            unsafe { GetForegroundWindow() == self.hwnd && !IsIconic(self.hwnd).as_bool() };
+        let capture = foreground && self.mode != InputMode::Paused && self.relative_mouse;
+        self.input.set_mode(if capture {
+            CaptureMode::Exclusive
+        } else {
+            CaptureMode::Mirror
+        });
+        // Global broadcast mirrors the whole local desktop. Focused/targeted
+        // modes use tile WM_MOUSE* messages directly, so no global mouse hook
+        // is installed there (it would add latency to the local pointer).
+        self.input.set_global_mouse(
+            self.mode == InputMode::GlobalBroadcast
+                && self.mode != InputMode::Paused
+                && !self.relative_mouse,
+        );
+        unsafe {
+            if foreground && self.mode != InputMode::Paused && self.relative_mouse {
+                let area = self.mouse_area_rect();
+                let _ = ClipCursor(Some(&area));
+            } else {
+                let _ = ClipCursor(None);
+            }
+        }
+    }
+
+    fn release_mouse_buttons(&mut self) {
+        let had_buttons = self.mouse_buttons != 0;
+        self.mouse_buttons = 0;
+        if let Some(tile) = self.captured_tile.take() {
+            unsafe {
+                if GetCapture() == tile {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        if had_buttons {
+            self.flush_queued_motion();
+            let _ = self.backend.send(ConsoleCommand::ReleaseAll);
+        }
+    }
+
+    fn toggle_relative_mouse(&mut self) {
+        self.set_relative_mouse(!self.relative_mouse);
+    }
+
+    fn set_relative_mouse(&mut self, on: bool) {
+        if self.relative_mouse == on {
+            self.sync_input_capture();
+            return;
+        }
+        self.release_mouse_buttons();
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: if on {
+                RAWINPUTDEVICE_FLAGS(0)
+            } else {
+                RIDEV_REMOVE
+            },
+            hwndTarget: if on { self.hwnd } else { HWND::default() },
+        };
+        match unsafe {
+            RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+        } {
+            Ok(()) => {
+                self.relative_mouse = on;
+                self.last_pointer = None;
+                self.last_error = Some(if on {
+                    "鼠标锁定已开启：按 Ctrl+Alt+Shift+P 暂停并释放鼠标".into()
+                } else {
+                    "鼠标锁定已关闭".into()
+                });
+            }
+            Err(error) => {
+                self.relative_mouse = false;
+                self.last_error = Some(format!("注册原始鼠标输入失败：{error}"));
+            }
+        }
+        self.sync_input_capture();
+        self.update_title();
+    }
+
+    fn handle_raw_input(&mut self, lparam: LPARAM) {
+        if !self.relative_mouse
+            || self.mode == InputMode::Paused
+            || unsafe { GetForegroundWindow() != self.hwnd }
+        {
+            return;
+        }
+        unsafe {
+            let mut raw = RAWINPUT::default();
+            let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+            let n = GetRawInputData(
+                HRAWINPUT(lparam.0 as *mut core::ffi::c_void),
+                RID_INPUT,
+                Some(&mut raw as *mut _ as *mut core::ffi::c_void),
+                &mut size,
+                std::mem::size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if n == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+                return;
+            }
+            let mouse = raw.data.mouse;
+            if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0
+                && (mouse.lLastX != 0 || mouse.lLastY != 0)
+            {
+                self.queue_motion(InputEvent::MouseRelative {
+                    dx: mouse.lLastX.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    dy: mouse.lLastY.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                });
+            }
+        }
+    }
+
+    fn on_tile_mouse(&mut self, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
+        let Some((session, video)) = self
+            .tiles
+            .iter()
+            .find(|(_, tile)| tile.hwnd == hwnd)
+            .map(|(session, tile)| (*session, (tile.info.width, tile.info.height)))
+        else {
+            return;
+        };
+
+        if message == WM_LBUTTONDOWN && self.focused != Some(session) {
+            self.focus_session(session);
+        }
+        // In global-mirror modes the low-level hook is the single source of
+        // mouse events for the whole desktop; forwarding tile messages too
+        // would duplicate every move/button.
+        if self.mode == InputMode::GlobalBroadcast && !self.relative_mouse {
+            return;
+        }
+        if !self.should_forward_input() {
+            return;
+        }
+        let is_target = self.mode == InputMode::GlobalBroadcast || self.focused == Some(session);
+        match message {
+            WM_MOUSEMOVE => {
+                if self.relative_mouse || !is_target {
+                    return;
+                }
+                let (x, y) = tile_point(hwnd, video, lparam);
+                if self.last_pointer != Some((session, x, y)) {
+                    self.last_pointer = Some((session, x, y));
+                    self.queue_motion(InputEvent::MouseAbsolute { x, y });
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+            | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let down = matches!(
+                    message,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                );
+                let button = match message {
+                    WM_LBUTTONDOWN | WM_LBUTTONUP => hive_protocol::input::MouseButton::Left,
+                    WM_RBUTTONDOWN | WM_RBUTTONUP => hive_protocol::input::MouseButton::Right,
+                    WM_MBUTTONDOWN | WM_MBUTTONUP => hive_protocol::input::MouseButton::Middle,
+                    WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                        if (wparam.0 >> 16) & 0xffff == 2 {
+                            hive_protocol::input::MouseButton::X2
+                        } else {
+                            hive_protocol::input::MouseButton::X1
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let bit = mouse_button_bit(button);
+                if down {
+                    if self.mouse_buttons == 0 {
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                        self.captured_tile = Some(hwnd);
+                    }
+                    self.mouse_buttons |= bit;
+                } else {
+                    self.mouse_buttons &= !bit;
+                    if self.mouse_buttons == 0 {
+                        if let Some(captured) = self.captured_tile.take() {
+                            unsafe {
+                                if GetCapture() == captured {
+                                    let _ = ReleaseCapture();
+                                }
+                            }
+                        }
+                    }
+                }
+                self.flush_queued_motion();
+                let event = if self.relative_mouse {
+                    InputEvent::MouseButton {
+                        button,
+                        down,
+                        at_current: true,
+                        x: 0,
+                        y: 0,
+                    }
+                } else {
+                    let (x, y) = tile_point(hwnd, video, lparam);
+                    self.last_pointer = Some((session, x, y));
+                    InputEvent::MouseButton {
+                        button,
+                        down,
+                        at_current: false,
+                        x,
+                        y,
+                    }
+                };
+                self.dispatch_input(event);
+            }
+            WM_MOUSEWHEEL => {
+                if !is_target {
+                    return;
+                }
+                self.flush_queued_motion();
+                self.dispatch_input(InputEvent::Scroll {
+                    dx: 0,
+                    dy: ((wparam.0 >> 16) & 0xffff) as u16 as i16,
+                });
+            }
+            WM_MOUSEHWHEEL => {
+                if !is_target {
+                    return;
+                }
+                self.flush_queued_motion();
+                self.dispatch_input(InputEvent::Scroll {
+                    dx: ((wparam.0 >> 16) & 0xffff) as u16 as i16,
+                    dy: 0,
+                });
+            }
+            WM_CAPTURECHANGED => {
+                let new_capture = HWND(lparam.0 as *mut core::ffi::c_void);
+                if self.captured_tile == Some(hwnd) && new_capture != hwnd {
+                    self.release_mouse_buttons();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn drain_input(&mut self) {
+        self.flush_queued_motion();
+        let mut pending_motion: Option<InputEvent> = None;
         while let Ok(event) = self.input.events.try_recv() {
+            let event = match event {
+                HostInputEvent::Input(input @ InputEvent::MouseAbsolute { .. }) => {
+                    if matches!(pending_motion, Some(InputEvent::MouseAbsolute { .. })) {
+                        pending_motion = Some(input);
+                    } else {
+                        self.flush_pending_motion(&mut pending_motion);
+                        pending_motion = Some(input);
+                    }
+                    continue;
+                }
+                HostInputEvent::Input(input @ InputEvent::MouseRelative { .. }) => {
+                    let merged = match pending_motion.take() {
+                        Some(InputEvent::MouseRelative { dx, dy }) => {
+                            let InputEvent::MouseRelative { dx: nx, dy: ny } = input else {
+                                unreachable!()
+                            };
+                            InputEvent::MouseRelative {
+                                dx: dx.saturating_add(nx),
+                                dy: dy.saturating_add(ny),
+                            }
+                        }
+                        Some(previous) => {
+                            self.dispatch_input(previous);
+                            input
+                        }
+                        None => input,
+                    };
+                    pending_motion = Some(merged);
+                    continue;
+                }
+                event => event,
+            };
             match event {
                 HostInputEvent::Hotkey(HostHotkey::PauseToggle) => {
-                    self.input.set_mode(CaptureMode::Mirror);
                     let mode = if self.mode == InputMode::Paused {
                         InputMode::FocusSingle
                     } else {
@@ -776,16 +1177,18 @@ impl ConsoleState {
                         mode,
                         selector: TargetSelector::AllConnected,
                     });
+                    self.sync_input_capture();
                     self.update_title();
                 }
                 HostInputEvent::Hotkey(HostHotkey::ReleaseAll) => {
-                    self.input.set_mode(CaptureMode::Mirror);
+                    self.release_mouse_buttons();
                     self.mode = InputMode::Paused;
                     let _ = self.backend.send(ConsoleCommand::ReleaseAll);
                     let _ = self.backend.send(ConsoleCommand::SetMode {
                         mode: InputMode::Paused,
                         selector: TargetSelector::AllConnected,
                     });
+                    self.sync_input_capture();
                     self.update_title();
                 }
                 HostInputEvent::Hotkey(HostHotkey::FocusSingle) => self.command(ID_FOCUS_SINGLE),
@@ -801,13 +1204,11 @@ impl ConsoleState {
                 HostInputEvent::Hotkey(HostHotkey::LayoutNine) => self.command(ID_LAYOUT_9),
                 HostInputEvent::Hotkey(HostHotkey::FocusNext) => self.cycle_focus(true),
                 HostInputEvent::Hotkey(HostHotkey::FocusPrevious) => self.cycle_focus(false),
-                HostInputEvent::Input(event) => {
-                    if self.should_forward_input() {
-                        let _ = self.backend.send(ConsoleCommand::DispatchInput(event));
-                    }
-                }
+                HostInputEvent::Input(event) => self.dispatch_input(event),
             }
         }
+        self.flush_pending_motion(&mut pending_motion);
+        self.sync_input_capture();
     }
 
     fn cycle_focus(&mut self, forward: bool) {
@@ -905,56 +1306,61 @@ impl ConsoleState {
                 let _ = self.backend.send(ConsoleCommand::SetLayout(Layout::Nine));
             }
             ID_FOCUS_SINGLE => {
-                self.input.set_mode(CaptureMode::Mirror);
                 self.mode = InputMode::FocusSingle;
                 let _ = self.backend.send(ConsoleCommand::SetMode {
                     mode: InputMode::FocusSingle,
                     selector: TargetSelector::AllConnected,
                 });
                 self.update_input_rect();
+                self.sync_input_capture();
                 self.update_title();
             }
             ID_FOCUS_BROADCAST => {
-                self.input.set_mode(CaptureMode::Mirror);
                 self.mode = InputMode::FocusBroadcast;
                 let _ = self.backend.send(ConsoleCommand::SetMode {
                     mode: InputMode::FocusBroadcast,
                     selector: TargetSelector::AllConnected,
                 });
                 self.update_input_rect();
+                self.sync_input_capture();
                 self.update_title();
             }
             ID_GLOBAL_MIRROR => {
-                self.input.set_mode(CaptureMode::Mirror);
                 self.mode = InputMode::GlobalBroadcast;
                 let _ = self.backend.send(ConsoleCommand::SetMode {
                     mode: InputMode::GlobalBroadcast,
                     selector: TargetSelector::AllConnected,
                 });
                 self.update_input_rect();
+                self.set_relative_mouse(false);
                 self.update_title();
             }
             ID_GLOBAL_EXCLUSIVE => {
+                // uulan's game mode is Raw Input + captured relative motion,
+                // not an absolute low-level mouse hook that freezes the local
+                // pointer. Selecting exclusive global broadcast enters that
+                // mode explicitly.
                 self.mode = InputMode::GlobalBroadcast;
                 let _ = self.backend.send(ConsoleCommand::SetMode {
                     mode: InputMode::GlobalBroadcast,
                     selector: TargetSelector::AllConnected,
                 });
                 self.update_input_rect();
-                self.input.set_mode(CaptureMode::Exclusive);
+                self.set_relative_mouse(true);
                 self.update_title();
             }
             ID_PAUSE => {
-                self.input.set_mode(CaptureMode::Mirror);
+                self.release_mouse_buttons();
                 self.mode = InputMode::Paused;
                 let _ = self.backend.send(ConsoleCommand::SetMode {
                     mode: InputMode::Paused,
                     selector: TargetSelector::AllConnected,
                 });
+                self.sync_input_capture();
                 self.update_title();
             }
             ID_RELEASE_ALL => {
-                self.input.set_mode(CaptureMode::Mirror);
+                self.release_mouse_buttons();
                 let _ = self.backend.send(ConsoleCommand::ReleaseAll);
                 self.update_title();
             }
@@ -1009,6 +1415,35 @@ impl ConsoleState {
                     self.update_title();
                 }
             }
+            ID_VIDEO_AUTO => {
+                let _ = self.backend.send(ConsoleCommand::SetVideoProfile(None));
+            }
+            ID_VIDEO_NATIVE => {
+                let _ = self.backend.send(ConsoleCommand::SetVideoProfile(Some(
+                    VideoProfile::native(),
+                )));
+            }
+            ID_VIDEO_QHD => {
+                let _ = self
+                    .backend
+                    .send(ConsoleCommand::SetVideoProfile(Some(VideoProfile::qhd())));
+            }
+            ID_VIDEO_FHD => {
+                let _ = self.backend.send(ConsoleCommand::SetVideoProfile(Some(
+                    VideoProfile::full_hd(),
+                )));
+            }
+            ID_VIDEO_HD => {
+                let _ = self
+                    .backend
+                    .send(ConsoleCommand::SetVideoProfile(Some(VideoProfile::hd())));
+            }
+            ID_VIDEO_PREVIEW => {
+                let _ = self
+                    .backend
+                    .send(ConsoleCommand::SetVideoProfile(Some(VideoProfile::grid9())));
+            }
+            ID_MOUSE_RELATIVE => self.toggle_relative_mouse(),
             ID_ALIGN_DISPLAYS => {
                 let _ = self.backend.send(ConsoleCommand::AlignDisplays);
             }
@@ -1050,13 +1485,13 @@ impl ConsoleState {
             self.update_title();
             return;
         };
-        self.input.set_mode(CaptureMode::Mirror);
         self.mode = mode;
         let _ = self.backend.send(ConsoleCommand::SetMode {
             mode,
             selector: TargetSelector::Groups(BTreeSet::from([group])),
         });
         self.update_input_rect();
+        self.sync_input_capture();
         self.update_title();
     }
     fn set_sink(&mut self, selection: SinkSelection) {
@@ -1263,6 +1698,10 @@ impl ConsoleState {
         }
     }
     fn close(&mut self) {
+        self.release_mouse_buttons();
+        unsafe {
+            let _ = ClipCursor(None);
+        }
         self.input.set_mode(CaptureMode::Mirror);
         if self.alignment_pending {
             let _ = self.backend.send(ConsoleCommand::RollbackAlignment);
@@ -1277,6 +1716,10 @@ impl ConsoleState {
 
 impl Drop for ConsoleState {
     fn drop(&mut self) {
+        self.release_mouse_buttons();
+        unsafe {
+            let _ = ClipCursor(None);
+        }
         let _ = self.backend.send(ConsoleCommand::Shutdown);
         if let Some(thread) = self.backend_thread.take() {
             let _ = thread.join();
@@ -1321,6 +1764,24 @@ unsafe extern "system" fn console_wndproc(
         }
         WM_TIMER if wparam.0 == TIMER_INPUT => {
             (*pointer).drain_input();
+            LRESULT(0)
+        }
+        WM_INPUT => {
+            (*pointer).handle_raw_input(lparam);
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            (*pointer).release_mouse_buttons();
+            (*pointer).sync_input_capture();
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            (*pointer).sync_input_capture();
+            LRESULT(0)
+        }
+        WM_ACTIVATEAPP if wparam.0 == 0 => {
+            (*pointer).release_mouse_buttons();
+            (*pointer).sync_input_capture();
             LRESULT(0)
         }
         WM_APP_BACKEND => {
@@ -1524,13 +1985,29 @@ unsafe extern "system" fn tile_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_LBUTTONDOWN {
-        let parent = GetParent(hwnd).unwrap_or_default();
-        let id = GetDlgCtrlID(hwnd);
-        if id > 0 {
-            let _ = PostMessageW(parent, WM_APP_FOCUS_TILE, WPARAM(id as usize), LPARAM(0));
+    let parent = GetParent(hwnd).unwrap_or_default();
+    let pointer = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut ConsoleState;
+    if !pointer.is_null() {
+        match message {
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+            | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL | WM_CAPTURECHANGED => {
+                (*pointer).on_tile_mouse(hwnd, message, wparam, lparam);
+                if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+                    return LRESULT(1);
+                }
+                return LRESULT(0);
+            }
+            WM_SETCURSOR
+                if (*pointer).relative_mouse
+                    && (*pointer).mode != InputMode::Paused
+                    && GetForegroundWindow() == parent =>
+            {
+                SetCursor(HCURSOR::default());
+                return LRESULT(1);
+            }
+            _ => {}
         }
-        return LRESULT(0);
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
 }
@@ -1556,6 +2033,47 @@ fn resize_decoder(tile: &mut Tile) {
     if let Some(decoder) = &mut tile.decoder {
         let size = client_size(tile.hwnd);
         let _ = decoder.resize(size);
+    }
+}
+
+/// Screen-space rectangle actually occupied by the letterboxed video picture.
+/// Mouse coordinates must map to this rectangle, not to the full child window.
+fn tile_input_rect(tile: &Tile) -> CaptureRect {
+    let client = client_size(tile.hwnd);
+    let video = (tile.info.width.max(1), tile.info.height.max(1));
+    let fitted = hive_media::renderer::fit(client, video);
+    let mut origin = POINT::default();
+    unsafe {
+        let _ = ClientToScreen(tile.hwnd, &mut origin);
+    }
+    CaptureRect::new(
+        origin.x + fitted.left,
+        origin.y + fitted.top,
+        origin.x + fitted.right,
+        origin.y + fitted.bottom,
+    )
+}
+
+/// Maps a tile client point into the uulan-style 0..65535 letterboxed video space.
+fn tile_point(hwnd: HWND, video: (u32, u32), lparam: LPARAM) -> (u16, u16) {
+    let client = client_size(hwnd);
+    let fitted = hive_media::renderer::fit(client, (video.0.max(1), video.1.max(1)));
+    let width = (fitted.right - fitted.left - 1).max(1) as i64;
+    let height = (fitted.bottom - fitted.top - 1).max(1) as i64;
+    let x = (lparam.0 & 0xffff) as u16 as i16 as i64;
+    let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i64;
+    let nx = ((x - i64::from(fitted.left)) * 65535 / width).clamp(0, 65535);
+    let ny = ((y - i64::from(fitted.top)) * 65535 / height).clamp(0, 65535);
+    (nx as u16, ny as u16)
+}
+
+fn mouse_button_bit(button: hive_protocol::input::MouseButton) -> u8 {
+    match button {
+        hive_protocol::input::MouseButton::Left => 1,
+        hive_protocol::input::MouseButton::Right => 2,
+        hive_protocol::input::MouseButton::Middle => 4,
+        hive_protocol::input::MouseButton::X1 => 8,
+        hive_protocol::input::MouseButton::X2 => 16,
     }
 }
 
