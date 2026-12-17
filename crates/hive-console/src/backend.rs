@@ -178,9 +178,14 @@ async fn run_backend(
     notify: std::sync::Arc<dyn Fn() + Send + Sync>,
     video: std::sync::Arc<VideoHub>,
 ) {
-    let mut pool = HostPool::new().with_machine_role(std::sync::Arc::new(
-        hive_service::role::WindowsMachineRoleLock::new(),
-    ));
+    let sink_video = std::sync::Arc::clone(&video);
+    let mut pool = HostPool::new()
+        .with_machine_role(std::sync::Arc::new(
+            hive_service::role::WindowsMachineRoleLock::new(),
+        ))
+        .with_video_sink(std::sync::Arc::new(move |session, frame| {
+            sink_video.push(session, frame);
+        }));
     load_saved_groups(&mut pool).await;
     let mut pending_alignment: Option<PendingAlignment> = None;
     let mut clipboard = ClipboardTracker::default();

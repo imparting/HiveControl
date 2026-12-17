@@ -25,6 +25,8 @@ use crate::{read_frame, write_frame, TransportError};
 
 pub const DEFAULT_AGENT_PORT: u16 = 47810;
 
+pub type FrameSink = Arc<dyn Fn(AssembledFrame) + Send + Sync>;
+
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error(transparent)]
@@ -78,20 +80,40 @@ pub fn normalize_agent_address(input: &str) -> String {
 }
 impl AgentClient {
     pub async fn connect(address: impl ToSocketAddrs, password: &str) -> Result<Self, ClientError> {
-        Self::connect_inner(address, password, false).await
+        Self::connect_inner(address, password, false, None).await
     }
 
     pub async fn connect_force(
         address: impl ToSocketAddrs,
         password: &str,
     ) -> Result<Self, ClientError> {
-        Self::connect_inner(address, password, true).await
+        Self::connect_inner(address, password, true, None).await
+    }
+
+    /// Connects using a caller-owned sink for complete frames. HostPool uses
+    /// this to deliver frames straight to the render queues without waiting
+    /// for the control/backend loop and its clipboard/sink polling.
+    pub async fn connect_with_sink(
+        address: impl ToSocketAddrs,
+        password: &str,
+        sink: FrameSink,
+    ) -> Result<Self, ClientError> {
+        Self::connect_inner(address, password, false, Some(sink)).await
+    }
+
+    pub async fn connect_force_with_sink(
+        address: impl ToSocketAddrs,
+        password: &str,
+        sink: FrameSink,
+    ) -> Result<Self, ClientError> {
+        Self::connect_inner(address, password, true, Some(sink)).await
     }
 
     async fn connect_inner(
         address: impl ToSocketAddrs,
         password: &str,
         force: bool,
+        sink: Option<FrameSink>,
     ) -> Result<Self, ClientError> {
         let mut stream = TcpStream::connect(address).await?;
         let peer = stream.peer_addr()?;
@@ -186,13 +208,19 @@ impl AgentClient {
         let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
         udp.connect(SocketAddr::new(peer.ip(), udp_port)).await?;
         let (video_tx, video_rx) = mpsc::unbounded_channel();
+        let frame_sink: FrameSink = match sink {
+            Some(sink) => sink,
+            None => Arc::new(move |frame| {
+                let _ = video_tx.send(frame);
+            }),
+        };
         let sync_waiters = Arc::new(Mutex::new(HashMap::new()));
         let last_frame_id = Arc::new(AtomicU32::new(0));
         let keyframe_requested = Arc::new(AtomicBool::new(false));
         let udp_task = tokio::spawn(run_udp_receiver(
             udp.clone(),
             udp_token,
-            video_tx,
+            frame_sink,
             sync_waiters.clone(),
             last_frame_id,
             keyframe_requested.clone(),
@@ -658,7 +686,7 @@ impl Drop for AgentClient {
 async fn run_udp_receiver(
     socket: Arc<UdpSocket>,
     token: u32,
-    frames: mpsc::UnboundedSender<AssembledFrame>,
+    frames: FrameSink,
     waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
     last_frame_id: Arc<AtomicU32>,
     keyframe_requested: Arc<AtomicBool>,
@@ -733,7 +761,7 @@ async fn dispatch_video_events(
     events: Vec<ReassemblyEvent>,
     token: u32,
     socket: &UdpSocket,
-    frames: &mpsc::UnboundedSender<AssembledFrame>,
+    frames: &FrameSink,
     last_frame_id: &AtomicU32,
     keyframe_requested: &AtomicBool,
 ) {
@@ -741,7 +769,7 @@ async fn dispatch_video_events(
         match event {
             ReassemblyEvent::Frame(frame) => {
                 last_frame_id.store(frame.id, Ordering::Relaxed);
-                let _ = frames.send(frame);
+                frames(frame);
             }
             ReassemblyEvent::Nack(nack) => {
                 if let Ok(packet) = encode_nack_datagram(token, &nack) {

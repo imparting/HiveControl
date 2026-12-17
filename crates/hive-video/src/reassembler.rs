@@ -6,7 +6,7 @@ use crate::{VideoError, MAX_VIDEO_PAYLOAD, SMALL_VIDEO_PAYLOAD};
 const FIRST_NACK_MS: u64 = 4;
 const NACK_RETRY_MS: u64 = 20;
 const HEARTBEAT_NACK_DEDUPE_MS: u64 = 4;
-const PREDICTION_STALL_MS: u64 = 60;
+const PREDICTION_STALL_MS: u64 = 120;
 const KEYFRAME_STALL_MS: u64 = 150;
 const MAX_FRAME_AGE_MS: u64 = 400;
 
@@ -31,6 +31,7 @@ struct Assembly {
     data: Vec<u8>,
     have: Vec<bool>,
     got: usize,
+    highest: Option<u16>,
     last_len: usize,
     key: bool,
     capture_us: u64,
@@ -104,6 +105,7 @@ impl Reassembler {
                 data: vec![0u8; total],
                 have: vec![false; usize::from(packet.count)],
                 got: 0,
+                highest: None,
                 last_len: 0,
                 key: packet.key,
                 capture_us: packet.capture_us,
@@ -129,6 +131,11 @@ impl Reassembler {
         assembly.data[offset..offset + packet.payload.len()].copy_from_slice(&packet.payload);
         assembly.have[index] = true;
         assembly.got += 1;
+        assembly.highest = Some(
+            assembly
+                .highest
+                .map_or(index as u16, |high| high.max(index as u16)),
+        );
         assembly.last_progress_ms = now_ms;
         if index + 1 == usize::from(packet.count) {
             assembly.last_len = packet.payload.len();
@@ -181,6 +188,20 @@ impl Reassembler {
             self.try_deliver(&mut events);
             return Ok(events);
         }
+        // Only NACK fragments that are provably lost/reordered: holes below
+        // the highest fragment already received. A missing tail may simply
+        // still be on the wire at a paced send rate; the sender's frame-end
+        // heartbeat NACKs that case immediately. This mirrors uulan and avoids
+        // duplicate retransmits that turn mild Wi-Fi jitter into stutter.
+        let hole_end = assembly.highest.map_or(0, usize::from);
+        let missing: Vec<u16> = assembly
+            .missing()
+            .into_iter()
+            .filter(|index| usize::from(*index) < hole_end)
+            .collect();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
         if now_ms.saturating_sub(assembly.last_progress_ms) < FIRST_NACK_MS
             || assembly
                 .last_nack_ms
@@ -191,7 +212,7 @@ impl Reassembler {
         assembly.last_nack_ms = Some(now_ms);
         Ok(vec![ReassemblyEvent::Nack(Nack {
             frame_id: next,
-            indices: assembly.missing(),
+            indices: missing,
         })])
     }
 

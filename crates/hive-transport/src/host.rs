@@ -12,7 +12,7 @@ use hive_video::AssembledFrame;
 use thiserror::Error;
 use tokio::net::ToSocketAddrs;
 
-use crate::client::{AgentClient, ClientError};
+use crate::client::{AgentClient, ClientError, FrameSink};
 
 #[derive(Debug, Error)]
 pub enum PoolError {
@@ -42,6 +42,7 @@ pub struct HostPool {
     gate: InputGate,
     sessions: BTreeMap<SessionId, SessionHandle>,
     video_profile_override: Option<VideoProfile>,
+    video_sink: Option<Arc<dyn Fn(SessionId, AssembledFrame) + Send + Sync>>,
     machine_role: Option<Arc<dyn MachineRoleLock>>,
     host_role_guard: Option<RoleGuard>,
 }
@@ -53,6 +54,7 @@ impl HostPool {
             gate: InputGate::new(),
             sessions: BTreeMap::new(),
             video_profile_override: None,
+            video_sink: None,
             machine_role: None,
             host_role_guard: None,
         }
@@ -60,6 +62,18 @@ impl HostPool {
 
     pub fn with_machine_role(mut self, role: Arc<dyn MachineRoleLock>) -> Self {
         self.machine_role = Some(role);
+        self
+    }
+
+    /// Delivers complete decoded-size frames directly to the viewer queues
+    /// from the AgentClient UDP task. This bypasses the backend control loop
+    /// (connect/clipboard/sink RPCs), which otherwise batches video when a
+    /// control request is awaiting a TCP response.
+    pub fn with_video_sink(
+        mut self,
+        sink: Arc<dyn Fn(SessionId, AssembledFrame) + Send + Sync>,
+    ) -> Self {
+        self.video_sink = Some(sink);
         self
     }
 
@@ -137,14 +151,23 @@ impl HostPool {
         password: &str,
         force: bool,
     ) -> Result<SessionId, PoolError> {
+        let session_id = SessionId::new();
+        let video_sink = self.video_sink.clone().map(|sink| {
+            Arc::new(move |frame: AssembledFrame| sink(session_id, frame)) as FrameSink
+        });
         let mut client = if force {
-            AgentClient::connect_force(address, password).await?
+            match video_sink {
+                Some(sink) => AgentClient::connect_force_with_sink(address, password, sink).await?,
+                None => AgentClient::connect_force(address, password).await?,
+            }
         } else {
-            AgentClient::connect(address, password).await?
+            match video_sink {
+                Some(sink) => AgentClient::connect_with_sink(address, password, sink).await?,
+                None => AgentClient::connect(address, password).await?,
+            }
         };
         let agent_id = AgentId(client.agent_id());
         let display = client.display();
-        let session_id = SessionId::new();
         self.policy
             .add_session(session_id, agent_id, label.clone(), display)?;
         let desired_profile = self.desired_video_profile(session_id, self.sessions.len() + 1)?;

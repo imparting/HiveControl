@@ -126,3 +126,30 @@ async fn discovery_reports_live_sink_status_changes() {
     assert_eq!(status.error_count, 7);
     task.abort();
 }
+
+#[tokio::test]
+async fn discovery_reaches_an_interface_broadcast_responder() {
+    let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let reply = DiscoveryReply {
+        version: DISCOVERY_VERSION,
+        tcp_port: 47810,
+        media_port: 47811,
+        name: "LAN-BROADCAST".into(),
+        displays: vec![],
+        agent_enabled: true,
+        sink_status: None,
+    };
+    let task = tokio::spawn(serve_discovery(socket, reply.clone()));
+    let targets = vec![SocketAddr::from(([255, 255, 255, 255], port))];
+    let found = discover_once(
+        "0.0.0.0:0".parse().unwrap(),
+        &targets,
+        Duration::from_millis(700),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].reply, reply);
+    task.abort();
+}

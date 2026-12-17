@@ -965,9 +965,10 @@ fn take_pending_display(state: &Mutex<DisplayRollback>) -> Option<DisplayMode> {
 // NACK retransmits and keyframe requests are no longer blocked behind a frame.
 const VIDEO_PACE_KBPS: u64 = 750_000;
 /// Permit at most this much wire time ahead of the clock before yielding back
-/// to the async loop. At 750 Mbit/s this is about 187 KB per burst, a little
-/// larger than one 4K preview frame and far below a typical socket buffer.
-const VIDEO_BURST_US: u64 = 2_000;
+/// to the async loop. At 750 Mbit/s this is about 16 KB of burst credit, the
+/// same limit as uulan's sender; large keyframes are split across bursts so
+/// Wi-Fi/switch queues do not receive the whole picture at line rate.
+const VIDEO_BURST_US: u64 = 171;
 const VIDEO_QUEUE_PACKETS: usize = 8_192;
 
 struct PacedVideo {

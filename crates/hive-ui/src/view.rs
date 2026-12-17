@@ -433,6 +433,11 @@ impl MainView {
         match message {
             UiMessage::Discovery(Ok(devices)) => {
                 self.discovering = false;
+                startup_event(
+                    "info",
+                    "discovery",
+                    &format!("LAN discovery found {} device(s)", devices.len()),
+                );
                 self.launch_notice = Some(if devices.is_empty() {
                     "未发现局域网设备，可输入地址后直接连接".into()
                 } else {
@@ -456,6 +461,11 @@ impl MainView {
             }
             UiMessage::Discovery(Err(error)) => {
                 self.discovering = false;
+                startup_event(
+                    "warn",
+                    "discovery",
+                    &format!("LAN discovery failed: {error}"),
+                );
                 self.launch_notice = Some(format!("发现失败：{error}"));
             }
             UiMessage::RefreshDiscovery => {
@@ -703,7 +713,17 @@ impl MainView {
             && self.connections.password_for(&normalized_address).is_some();
         let last_saved_password = self.connections.last_password().map(str::to_owned);
 
-        let devices = self.discovered.clone();
+        let local_name = std::env::var("COMPUTERNAME").ok();
+        let devices = self
+            .discovered
+            .clone()
+            .into_iter()
+            .filter(|device| {
+                local_name
+                    .as_deref()
+                    .is_none_or(|name| !device.name.eq_ignore_ascii_case(name))
+            })
+            .collect::<Vec<_>>();
         let has_devices = !devices.is_empty();
         let rows: Vec<AnyElement> = devices
             .into_iter()
@@ -820,12 +840,17 @@ impl MainView {
                                                 div()
                                                     .text_sm()
                                                     .text_color(theme.muted_foreground)
-                                                    .child("被控端地址"),
+                                                    .child("当前设备"),
                                             )
                                             .child(
-                                                Input::new(&self.address)
-                                                    .w_full()
-                                                    .disabled(running),
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(if address_empty {
+                                                        "请从下方局域网设备列表选择".to_owned()
+                                                    } else {
+                                                        normalized_address.clone()
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -924,7 +949,7 @@ impl MainView {
                                         div()
                                             .text_sm()
                                             .text_color(theme.muted_foreground)
-                                            .child("发现默认端口 TCP 47810 / UDP 47812；也可以手工填写其他地址"),
+                                            .child("打开“允许被控”的设备会自动显示，每 5 秒自动刷新"),
                                     ),
                             )
                             .child(
