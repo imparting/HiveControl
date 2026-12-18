@@ -8,7 +8,33 @@ mod instance;
 #[cfg(windows)]
 pub mod tray;
 
+use gpui_kit::{AssetSource, SharedString};
 use model::UiModel;
+
+gpui_kit::assets::icon_assets!(ExtraIcons, [Monitor, ScreenShare, Users]);
+
+/// Default GPUI component assets plus the few Lucide icons used by the
+/// HiveControl navigation. The default bundle intentionally contains only a
+/// subset, so using Monitor/ScreenShare/Users without this wrapper left the
+/// Control, This PC and Groups entries blank.
+pub struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
 
 pub fn run(model: UiModel) -> anyhow::Result<()> {
     #[cfg(windows)]
@@ -29,4 +55,23 @@ pub fn run(model: UiModel) -> anyhow::Result<()> {
         }
     };
     view::run(model)
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    #[test]
+    fn navigation_icons_are_embedded() {
+        for path in [
+            "icons/monitor.svg",
+            "icons/screen-share.svg",
+            "icons/users.svg",
+        ] {
+            assert!(
+                AppAssets.load(path).unwrap().is_some(),
+                "missing navigation icon {path}"
+            );
+        }
+    }
 }

@@ -199,7 +199,7 @@ pub fn run(model: UiModel) -> anyhow::Result<()> {
     startup_event("info", "ui_run", "creating GPUI application");
     let dark = model.dark;
     let app = gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(crate::AppAssets)
         .with_quit_mode(QuitMode::Explicit);
     let startup_error = Arc::new(Mutex::new(None::<String>));
     let run_error = Arc::clone(&startup_error);
@@ -702,7 +702,7 @@ impl MainView {
             .gap_1()
             .child(nav("nav-control", IconName::Monitor, Page::Control, cx))
             .child(nav("nav-agent", IconName::ScreenShare, Page::Agent, cx))
-            .child(nav("nav-groups", IconName::Monitor, Page::Groups, cx))
+            .child(nav("nav-groups", IconName::Users, Page::Groups, cx))
             .child(nav("nav-settings", IconName::Settings, Page::Settings, cx))
             .child(nav("nav-about", IconName::Info, Page::About, cx))
             .child(div().flex_1())

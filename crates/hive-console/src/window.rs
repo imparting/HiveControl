@@ -638,9 +638,12 @@ impl ConsoleState {
         tile.stream_generation = tile.info.stream_generation;
         if stream_changed {
             // The render thread swaps only the decoder at the replacement
-            // encoder's first keyframe. Keep its D3D11 swap chain alive; just
-            // clear metrics until the new stream publishes its first second.
-            tile.metrics = Arc::new(Mutex::new(VideoMetrics::default()));
+            // encoder's first keyframe. Keep both its D3D11 swap chain and the
+            // shared metrics Arc alive; clear the values in place so the next
+            // measurement window is visible to this tile again.
+            if let Ok(mut metrics) = tile.metrics.lock() {
+                *metrics = VideoMetrics::default();
+            }
         }
         let needs_renderer = tile.renderer.is_none();
         self.refresh_tile_status(session);

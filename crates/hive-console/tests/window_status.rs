@@ -80,7 +80,22 @@ fn assert_status_overlay_is_transparent(badge: HWND) {
     loop {
         let ex_style = unsafe { GetWindowLongPtrW(badge, GWL_EXSTYLE) } as u32;
         if ex_style & WS_EX_LAYERED.0 != 0 && ex_style & WS_EX_TRANSPARENT.0 != 0 {
-            break;
+            let mut key = COLORREF(0);
+            let mut alpha = 0u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            let attributes = unsafe {
+                GetLayeredWindowAttributes(
+                    badge,
+                    Some(&mut key as *mut _),
+                    Some(&mut alpha as *mut _),
+                    Some(&mut flags as *mut _),
+                )
+            };
+            if attributes.is_ok() {
+                assert_eq!(key, COLORREF(0));
+                assert_ne!(flags.0 & LWA_COLORKEY.0, 0);
+                return;
+            }
         }
         assert!(
             Instant::now() < deadline,
@@ -88,20 +103,6 @@ fn assert_status_overlay_is_transparent(badge: HWND) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut key = COLORREF(0);
-    let mut alpha = 0u8;
-    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-    unsafe {
-        GetLayeredWindowAttributes(
-            badge,
-            Some(&mut key as *mut _),
-            Some(&mut alpha as *mut _),
-            Some(&mut flags as *mut _),
-        )
-        .expect("status overlay layered attributes");
-    }
-    assert_eq!(key, COLORREF(0));
-    assert_ne!(flags.0 & LWA_COLORKEY.0, 0);
 }
 
 fn sibling_z_index(parent: HWND, target: HWND) -> Option<usize> {
@@ -268,6 +269,31 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         assert!(
             Instant::now() < quality_deadline,
             "quality selection did not update the HUD and title: title={title:?}, badge={badge_text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The renderer stays alive across a quality switch, so its metrics Arc
+    // must stay shared with the tile. Feed one more measurement window and
+    // make sure bitrate reappears instead of remaining at "-- Mbit/s".
+    for index in 24..48u32 {
+        let _ = video_tx.send(EncodedVideoFrame {
+            id: index,
+            key: true,
+            capture_us: unix_time_us(),
+            data: vec![index as u8; 2048],
+        });
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let metrics_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let text = window_text(badge);
+        if text.contains("Mbit/s") && !text.contains("-- Mbit/s") {
+            break;
+        }
+        assert!(
+            Instant::now() < metrics_deadline,
+            "stream metrics disappeared after quality switch: {text:?}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
