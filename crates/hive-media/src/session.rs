@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,6 +14,45 @@ use crate::displays::Display;
 use crate::encoder::{EncStats, Encoded, Encoder, Output};
 use crate::renderer::Renderer;
 use crate::{ComGuard, MfGuard};
+
+struct SendEncoder(Encoder);
+
+// SAFETY: The encoder is built in an MTA against the capture device's
+// multithread-protected D3D11 device, then exclusively moved to the capture
+// thread before any picture is submitted to it.
+unsafe impl Send for SendEncoder {}
+
+/// A replacement encoder being built on a helper thread while the previous
+/// encoder keeps streaming. The capture thread polls it between frames.
+pub struct ProfileBuild {
+    negotiated: NegotiatedVideo,
+    receiver: Receiver<Result<SendEncoder, String>>,
+}
+
+impl ProfileBuild {
+    pub fn negotiated(&self) -> NegotiatedVideo {
+        self.negotiated
+    }
+
+    fn try_finish(&mut self) -> Option<Result<Encoder, String>> {
+        match self.receiver.try_recv() {
+            Ok(Ok(SendEncoder(encoder))) => Some(Ok(encoder)),
+            Ok(Err(error)) => Some(Err(error)),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                "replacement encoder builder stopped unexpectedly".into(),
+            )),
+        }
+    }
+}
+
+/// Result of preparing a profile change. In-place rate changes finish
+/// immediately; size changes build the replacement encoder off the capture
+/// thread so the old stream can keep running until the handoff.
+pub enum ProfileSwitch {
+    InPlace,
+    Rebuild(ProfileBuild),
+}
 
 pub struct CaptureSession {
     // Drop the encoder first: it may own a worker and hardware session.
@@ -165,11 +204,10 @@ impl CaptureSession {
         }
         if self.width == width && self.height == height {
             // Resolution is unchanged: an active MFT/software encoder can
-            // change FPS and bitrate in place. Rebuilding it here made an
-            // otherwise instant 30→60 / bitrate switch pause for hundreds of
-            // milliseconds. A keyframe at the next encoder id lets the viewer
-            // swap only its decoder when FPS changed; bitrate-only changes
-            // need no decoder handoff at all.
+            // change FPS and bitrate in place. The decoder stays alive too:
+            // changing frame rate or bitrate never changes the bitstream
+            // geometry, so forcing a keyframe and rebuilding the decoder here
+            // only made quality switches visibly hitch.
             let fps_changed = self.fps != fps;
             let kbps_changed = self.kbps != negotiated.max_kbps;
             if fps_changed || kbps_changed {
@@ -181,8 +219,7 @@ impl CaptureSession {
                 }
             }
             self.profile = profile;
-            self.request_keyframe();
-            return Ok(fps_changed.then(|| self.next_id.load(Ordering::Relaxed)));
+            return Ok(None);
         }
         let encoder = build_encoder(
             &self.capture,
@@ -205,6 +242,99 @@ impl CaptureSession {
         self.next_frame_at = Instant::now();
         self.request_keyframe();
         Ok(Some(first_frame_id))
+    }
+
+    /// Prepares a profile change without blocking the capture thread. When
+    /// only FPS/bitrate changed, this updates the encoder in place and returns
+    /// `InPlace` immediately. A resolution change builds the replacement
+    /// encoder on a helper thread while the current encoder keeps streaming.
+    pub fn prepare_profile_switch(&mut self, profile: VideoProfile) -> Result<ProfileSwitch> {
+        self.refresh_display_mode();
+        let negotiated = negotiate(&profile, &self.display_mode)
+            .context("negotiate replacement capture profile")?;
+        let width = u32::from(negotiated.width);
+        let height = u32::from(negotiated.height);
+        let fps = u32::from(negotiated.fps);
+        let kbps = negotiated.max_kbps;
+        if self.width == width && self.height == height {
+            if self.profile == profile && self.fps == fps && self.kbps == kbps {
+                // HostPool re-applies the desired profile after connecting.
+                // Ask for a reference frame for the viewer, but do not touch
+                // the encoder or decoder.
+                self.request_keyframe();
+                return Ok(ProfileSwitch::InPlace);
+            }
+            let fps_changed = self.fps != fps;
+            let kbps_changed = self.kbps != kbps;
+            if fps_changed || kbps_changed {
+                self.encoder.set_rate(fps, kbps);
+                self.fps = fps;
+                self.kbps = kbps;
+                if fps_changed {
+                    self.next_frame_at = Instant::now();
+                }
+            }
+            self.profile = profile;
+            return Ok(ProfileSwitch::InPlace);
+        }
+        let device = self.capture.device.clone();
+        let vendor = self.capture.vendor;
+        let software = self.capture.software;
+        let next_id = Arc::clone(&self.next_id);
+        let stats = Arc::clone(&self.stats);
+        let output = Arc::clone(&self.output);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new()
+            .name("hive-encoder-build".into())
+            .spawn(move || {
+                let _com = ComGuard::init();
+                let (result, _mf_guard) = match MfGuard::startup() {
+                    Ok(guard) => (
+                        Encoder::new(
+                            &device, vendor, width, height, fps, kbps, false, false, software,
+                            next_id, output, stats,
+                        )
+                        .context("create replacement H.264 encoder")
+                        .map(SendEncoder)
+                        .map_err(|error| format!("{error:#}")),
+                        Some(guard),
+                    ),
+                    Err(error) => (
+                        Err(format!(
+                            "start Media Foundation for encoder build: {error:#}"
+                        )),
+                        None,
+                    ),
+                };
+                let _ = sender.send(result);
+            })
+            .context("spawn replacement encoder builder")?;
+        Ok(ProfileSwitch::Rebuild(ProfileBuild {
+            negotiated,
+            receiver,
+        }))
+    }
+
+    /// Installs an encoder built by `prepare_profile_switch`. Dropping the old
+    /// encoder drains its in-flight picture first, so the returned id is the
+    /// first frame the replacement encoder can emit.
+    pub fn install_profile_encoder(
+        &mut self,
+        profile: VideoProfile,
+        negotiated: NegotiatedVideo,
+        encoder: Encoder,
+    ) -> Option<u32> {
+        self.encoder = encoder;
+        let first_frame_id = self.next_id.load(Ordering::Relaxed);
+        self.profile = profile;
+        self.width = u32::from(negotiated.width);
+        self.height = u32::from(negotiated.height);
+        self.fps = u32::from(negotiated.fps);
+        self.kbps = negotiated.max_kbps;
+        self.pending_capture_us = None;
+        self.next_frame_at = Instant::now();
+        self.request_keyframe();
+        Some(first_frame_id)
     }
 
     fn refresh_display_mode(&mut self) {
@@ -318,6 +448,13 @@ enum CaptureCommand {
     },
 }
 
+struct PendingProfile {
+    profile: VideoProfile,
+    negotiated: NegotiatedVideo,
+    build: ProfileBuild,
+    reply: mpsc::SyncSender<Result<Option<u32>, String>>,
+}
+
 pub struct CaptureThread {
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
@@ -370,15 +507,59 @@ impl CaptureThread {
                 }
                 'capture: loop {
                     let mut restart = false;
+                    let mut pending_profile: Option<PendingProfile> = None;
                     while !thread_stop.load(Ordering::Relaxed) {
+                        // A size change is built on a helper thread while the old
+                        // encoder keeps producing frames. Poll the builder between
+                        // capture ticks and install it only once it is ready.
+                        if let Some(pending) = pending_profile.as_mut() {
+                            if let Some(result) = pending.build.try_finish() {
+                                let pending = pending_profile.take().unwrap();
+                                match result {
+                                    Ok(encoder) => {
+                                        let first_frame_id = session.install_profile_encoder(
+                                            pending.profile,
+                                            pending.negotiated,
+                                            encoder,
+                                        );
+                                        active_profile = pending.profile;
+                                        *thread_error.lock().unwrap() = None;
+                                        let _ = pending.reply.send(Ok(first_frame_id));
+                                    }
+                                    Err(message) => {
+                                        *thread_error.lock().unwrap() = Some(message.clone());
+                                        crate::log(format!(
+                                            "profile switch failed; keeping previous encoder: {message}"
+                                        ));
+                                        let _ = pending.reply.send(Err(message));
+                                    }
+                                }
+                            }
+                        }
                         loop {
                             match receiver.try_recv() {
                                 Ok(CaptureCommand::SetProfile { profile, reply }) => {
-                                    match session.set_profile(profile) {
-                                        Ok(first_frame_id) => {
+                                    if pending_profile.is_some() {
+                                        let _ = reply.send(Err(
+                                            "another video profile change is still in progress"
+                                                .into(),
+                                        ));
+                                        continue;
+                                    }
+                                    match session.prepare_profile_switch(profile) {
+                                        Ok(ProfileSwitch::InPlace) => {
                                             active_profile = profile;
                                             *thread_error.lock().unwrap() = None;
-                                            let _ = reply.send(Ok(first_frame_id));
+                                            let _ = reply.send(Ok(None));
+                                        }
+                                        Ok(ProfileSwitch::Rebuild(build)) => {
+                                            let negotiated = build.negotiated();
+                                            pending_profile = Some(PendingProfile {
+                                                profile,
+                                                negotiated,
+                                                build,
+                                                reply,
+                                            });
                                         }
                                         Err(error) => {
                                             let message = format!("{error:#}");
@@ -386,10 +567,6 @@ impl CaptureThread {
                                             crate::log(format!(
                                                 "profile switch failed; keeping previous encoder: {message}"
                                             ));
-                                            // CaptureSession::set_profile builds the replacement
-                                            // before replacing the old encoder, so a failure leaves
-                                            // the current stream healthy. Report it instead of
-                                            // silently reconnecting with the old profile.
                                             let _ = reply.send(Err(message));
                                         }
                                     }
@@ -411,6 +588,11 @@ impl CaptureThread {
                             session.request_keyframe();
                         }
                         if let Err(error) = session.tick(100) {
+                            if let Some(pending) = pending_profile.take() {
+                                let _ = pending.reply.send(Err(format!(
+                                    "capture pipeline failed during profile switch: {error:#}"
+                                )));
+                            }
                             *thread_error.lock().unwrap() = Some(format!("{error:#}"));
                             crate::log(format!("capture session error; restarting: {error:#}"));
                             restart = true;
@@ -578,6 +760,21 @@ impl DisplaySession {
 
     pub fn fps(&self) -> u32 {
         self.fps
+    }
+
+    /// Clones the multithread-protected D3D11 device so a replacement decoder
+    /// can be prepared on a helper thread while the old stream keeps drawing.
+    pub fn device(&self) -> windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        self.renderer.device.clone()
+    }
+
+    /// Installs a decoder created in advance by the render loop's preparation
+    /// thread. The swap chain and last presented picture stay untouched.
+    pub fn install_decoder(&mut self, decoder: Decoder, width: u32, height: u32, fps: u32) {
+        self.decoder = decoder;
+        self.width = width;
+        self.height = height;
+        self.fps = fps;
     }
 
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {

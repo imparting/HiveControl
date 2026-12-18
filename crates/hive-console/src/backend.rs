@@ -202,7 +202,12 @@ async fn run_backend(
             sink_video.push(session, frame);
         }))
         .with_stream_switch_hook(std::sync::Arc::new(move |session, switch| match switch {
-            StreamSwitch::Begin => switch_video.begin_stream_switch(session),
+            StreamSwitch::Begin { negotiated } => switch_video.begin_stream_switch(
+                session,
+                u32::from(negotiated.width),
+                u32::from(negotiated.height),
+                u32::from(negotiated.fps),
+            ),
             StreamSwitch::Applied {
                 negotiated,
                 first_frame_id,

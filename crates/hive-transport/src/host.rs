@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use hive_protocol::input::InputEvent;
 use hive_protocol::sink::{SinkSelection, SinkStatus};
-use hive_protocol::video::{DisplayMode, NegotiatedVideo, VideoProfile};
+use hive_protocol::video::{negotiate, DisplayMode, NegotiatedVideo, VideoProfile};
 use hive_protocol::{AgentId, SessionId};
 use hive_session::gate::{GateAction, InputGate, InputMode};
 use hive_session::lease::{MachineRoleError, MachineRoleLock, RoleGuard};
@@ -213,11 +213,14 @@ pub enum PoolError {
 }
 
 /// Stream-boundary lifecycle emitted around an Agent profile renegotiation.
-/// The video queue holds incoming frames during `Begin` and resumes only after
-/// `Applied` supplies the replacement encoder's first frame id.
+/// `Begin` lets the viewer prepare for the target size while old frames keep
+/// playing; `Applied` supplies the replacement encoder's exact first frame id,
+/// and the viewer swaps decoders only when that stream's keyframe arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamSwitch {
-    Begin,
+    Begin {
+        negotiated: NegotiatedVideo,
+    },
     Applied {
         negotiated: NegotiatedVideo,
         first_frame_id: Option<u32>,
@@ -731,9 +734,16 @@ impl HostPool {
 
     async fn reapply_video_profile(&mut self, session_id: SessionId) -> Result<(), PoolError> {
         let desired = self.desired_video_profile(session_id, self.sessions.len().max(1))?;
+        let display = self
+            .sessions
+            .get(&session_id)
+            .ok_or(PoolError::UnknownSession)?
+            .display;
         let hook = self.stream_switch.clone();
         if let Some(hook) = &hook {
-            hook(session_id, StreamSwitch::Begin);
+            if let Ok(negotiated) = negotiate(&desired, &display) {
+                hook(session_id, StreamSwitch::Begin { negotiated });
+            }
         }
         let result = self
             .sessions
@@ -777,8 +787,11 @@ impl HostPool {
             if self.sessions.get(&session_id).unwrap().desired_profile == desired {
                 continue;
             }
+            let display = self.sessions.get(&session_id).unwrap().display;
             if let Some(hook) = &hook {
-                hook(session_id, StreamSwitch::Begin);
+                if let Ok(negotiated) = negotiate(&desired, &display) {
+                    hook(session_id, StreamSwitch::Begin { negotiated });
+                }
             }
             let result = self
                 .sessions

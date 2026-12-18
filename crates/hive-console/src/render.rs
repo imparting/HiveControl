@@ -4,7 +4,7 @@
 //! the Agent for a fresh keyframe when the queue cannot be decoded in order.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,7 +27,8 @@ const MIN_BACKLOG_US: u64 = 35_000;
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(200);
 
 /// Descriptor for a replacement encoder stream. `first_frame_id` is the id of
-/// the first frame emitted after the switch (None when only rate changed).
+/// the first frame emitted after a replacement encoder is installed (`None`
+/// when only FPS/bitrate changed in place and the decoder stays alive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamConfig {
     pub width: u32,
@@ -55,8 +56,9 @@ struct QueueState {
     frames: VecDeque<QueuedFrame>,
     closed: bool,
     reset: bool,
-    hold: bool,
+    preparing_stream: Option<StreamConfig>,
     pending_stream: Option<StreamConfig>,
+    cancel_switch: bool,
 }
 
 pub struct VideoSession {
@@ -68,6 +70,9 @@ struct FrameBatch {
     frames: Vec<QueuedFrame>,
     reset: bool,
     closed: bool,
+    preparing: Option<StreamConfig>,
+    applied: Option<StreamConfig>,
+    cancelled: bool,
 }
 
 impl VideoSession {
@@ -77,8 +82,9 @@ impl VideoSession {
                 frames: VecDeque::new(),
                 closed: false,
                 reset: false,
-                hold: false,
+                preparing_stream: None,
                 pending_stream: None,
+                cancel_switch: false,
             }),
             cv: Condvar::new(),
         }
@@ -119,32 +125,46 @@ impl VideoSession {
         self.cv.notify_all();
     }
 
-    fn begin_stream_switch(&self) {
-        self.state.lock().unwrap().hold = true;
+    /// Announces the target of a profile renegotiation. Unlike the previous
+    /// queue-hold design, old frames keep flowing and rendering while the Agent
+    /// builds the replacement encoder, so the picture never freezes during the
+    /// switch. The render loop uses the target only to pre-open a decoder.
+    fn begin_stream_switch(&self, width: u32, height: u32, fps: u32) {
+        let mut state = self.state.lock().unwrap();
+        state.preparing_stream = Some(StreamConfig {
+            width,
+            height,
+            fps,
+            first_frame_id: None,
+        });
+        state.cancel_switch = false;
         self.cv.notify_all();
     }
 
     fn apply_stream_switch(&self, config: StreamConfig) {
         let mut state = self.state.lock().unwrap();
+        state.preparing_stream = None;
         state.pending_stream = Some(config);
-        state.hold = false;
+        state.cancel_switch = false;
         self.cv.notify_all();
     }
 
     fn cancel_stream_switch(&self) {
         let mut state = self.state.lock().unwrap();
-        state.hold = false;
+        state.preparing_stream = None;
+        state.cancel_switch = true;
         self.cv.notify_all();
-    }
-
-    fn take_stream_config(&self) -> Option<StreamConfig> {
-        self.state.lock().unwrap().pending_stream.take()
     }
 
     fn wait_batch(&self, timeout: Duration) -> FrameBatch {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap();
-        while !state.closed && (state.frames.is_empty() || state.hold) {
+        while !state.closed
+            && state.frames.is_empty()
+            && state.preparing_stream.is_none()
+            && state.pending_stream.is_none()
+            && !state.cancel_switch
+        {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -152,17 +172,13 @@ impl VideoSession {
             let (next, _) = self.cv.wait_timeout(state, remaining).unwrap();
             state = next;
         }
-        if state.hold {
-            return FrameBatch {
-                frames: Vec::new(),
-                reset: false,
-                closed: state.closed,
-            };
-        }
         FrameBatch {
             frames: state.frames.drain(..).collect(),
             reset: std::mem::take(&mut state.reset),
             closed: state.closed,
+            preparing: state.preparing_stream.take(),
+            applied: state.pending_stream.take(),
+            cancelled: std::mem::take(&mut state.cancel_switch),
         }
     }
 }
@@ -187,8 +203,9 @@ impl VideoHub {
         self.session(session).push(frame);
     }
 
-    pub fn begin_stream_switch(&self, session: SessionId) {
-        self.session(session).begin_stream_switch();
+    pub fn begin_stream_switch(&self, session: SessionId, width: u32, height: u32, fps: u32) {
+        self.session(session)
+            .begin_stream_switch(width, height, fps);
     }
 
     pub fn apply_stream_switch(
@@ -436,6 +453,166 @@ fn frame_at_or_after(frame_id: u32, first_id: u32) -> bool {
     (frame_id.wrapping_sub(first_id) as i32) >= 0
 }
 
+struct SendDecoder(hive_media::decoder::Decoder);
+
+// SAFETY: The decoder is created in the process MTA against the renderer's
+// multithread-protected D3D11 device, then moved to the render thread without
+// ever being used from two threads at once.
+unsafe impl Send for SendDecoder {}
+
+/// Replacement decoder being created while the old stream continues to decode
+/// and present frames. Finishing the preparation normally happens long before
+/// the replacement encoder's first keyframe arrives.
+struct PreparedDecoder {
+    width: u32,
+    height: u32,
+    receiver: Receiver<std::result::Result<SendDecoder, String>>,
+}
+
+impl PreparedDecoder {
+    fn matches(&self, width: u32, height: u32) -> bool {
+        self.width == width && self.height == height
+    }
+
+    fn finish(self) -> std::result::Result<hive_media::decoder::Decoder, String> {
+        match self.receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(SendDecoder(decoder))) => Ok(decoder),
+            Ok(Err(error)) => Err(error),
+            Err(RecvTimeoutError::Timeout) => {
+                Err("timed out preparing the replacement decoder".into())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("decoder preparation thread stopped unexpectedly".into())
+            }
+        }
+    }
+}
+
+fn spawn_decoder_preparation(session: &DisplaySession, config: StreamConfig) -> PreparedDecoder {
+    let device = session.device();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("hive-console-decoder-prep".into())
+        .spawn(move || {
+            let _com = hive_media::ComGuard::init();
+            let (result, _mf_guard) = match hive_media::MfGuard::startup() {
+                Ok(guard) => (
+                    hive_media::decoder::Decoder::new(
+                        &device,
+                        false,
+                        config.width,
+                        config.height,
+                        config.fps,
+                    )
+                    .map(SendDecoder)
+                    .map_err(|error| {
+                        format!(
+                            "create replacement hardware H.264 decoder for {}x{}@{}: {error:#}",
+                            config.width, config.height, config.fps
+                        )
+                    }),
+                    Some(guard),
+                ),
+                Err(error) => (Err(format!("start Media Foundation: {error:#}")), None),
+            };
+            let _ = sender.send(result);
+        });
+    PreparedDecoder {
+        width: config.width,
+        height: config.height,
+        receiver,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_catch_up(
+    frames: &mut Vec<QueuedFrame>,
+    reset: bool,
+    fps: u32,
+    now: Instant,
+    session: &mut DisplaySession,
+    skip_until_key: &mut bool,
+    stats: &mut StatsAccum,
+    backend: &CommandSender,
+    session_id: SessionId,
+    last_keyframe_request: &mut Option<Instant>,
+) {
+    if reset {
+        session.flush();
+        if let Some(key) = frames.iter().position(|queued| queued.frame.key) {
+            stats.dropped = stats.dropped.saturating_add(key as u64);
+            frames.drain(..key);
+            *skip_until_key = false;
+        } else {
+            stats.dropped = stats.dropped.saturating_add(frames.len() as u64);
+            frames.clear();
+            session.flush();
+            *skip_until_key = true;
+            request_keyframe(backend, session_id, last_keyframe_request);
+        }
+    }
+    if frames.is_empty() {
+        return;
+    }
+    match plan_catch_up(frames, fps, now) {
+        CatchUp::DecodeAll => {}
+        CatchUp::DropBefore(index) => {
+            stats.dropped = stats.dropped.saturating_add(index as u64);
+            frames.drain(..index);
+            session.flush();
+        }
+        CatchUp::ResetAndRequestKeyframe => {
+            stats.dropped = stats.dropped.saturating_add(frames.len() as u64);
+            frames.clear();
+            session.flush();
+            *skip_until_key = true;
+            request_keyframe(backend, session_id, last_keyframe_request);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frames(
+    session: &mut DisplaySession,
+    frames: Vec<QueuedFrame>,
+    skip_until_key: &mut bool,
+    stats: &mut StatsAccum,
+    backend: &CommandSender,
+    session_id: SessionId,
+    last_keyframe_request: &mut Option<Instant>,
+) -> Option<(hive_media::decoder::Decoded, u64)> {
+    let mut newest = None;
+    for queued in frames {
+        stats.bytes = stats.bytes.saturating_add(queued.frame.data.len() as u64);
+        if *skip_until_key {
+            if !queued.frame.key {
+                stats.dropped = stats.dropped.saturating_add(1);
+                continue;
+            }
+            *skip_until_key = false;
+            session.flush();
+        }
+        match session.decode(&queued.frame.data, queued.frame.id) {
+            Ok(Some(decoded)) => {
+                // Decode the whole batch to keep the reference chain, but
+                // present only the newest picture once. This is uulan's
+                // render-thread batching policy and avoids a Present per
+                // stale frame when the viewer briefly falls behind.
+                newest = Some((decoded, queued.frame.capture_us));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                stats.dropped = stats.dropped.saturating_add(1);
+                session.flush();
+                *skip_until_key = true;
+                newest = None;
+                request_keyframe(backend, session_id, last_keyframe_request);
+            }
+        }
+    }
+    newest
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_loop(
     mut session: DisplaySession,
@@ -449,6 +626,7 @@ fn render_loop(
     let mut current_fps = fps.max(1);
     let mut skip_until_key = false;
     let mut pending_switch: Option<StreamConfig> = None;
+    let mut prepared_decoder: Option<PreparedDecoder> = None;
     let mut last_keyframe_request: Option<Instant> = None;
     let mut last_rendered_at = Instant::now();
     let mut stats = StatsAccum::default();
@@ -458,9 +636,53 @@ fn render_loop(
             return;
         }
         let batch = video.wait_batch(Duration::from_millis(500));
-        if let Some(config) = video.take_stream_config() {
-            pending_switch = Some(config);
+
+        // `Begin` only asks us to pre-open the decoder for the target size.
+        // Frames from the old stream are deliberately not held: the render
+        // thread keeps decoding and presenting them while the Agent builds
+        // the replacement encoder.
+        if let Some(preparing) = batch.preparing {
+            let current = session.size();
+            if (preparing.width, preparing.height) != current {
+                let already = prepared_decoder
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.matches(preparing.width, preparing.height));
+                if !already {
+                    prepared_decoder = Some(spawn_decoder_preparation(&session, preparing));
+                }
+            } else {
+                prepared_decoder = None;
+            }
         }
+
+        if batch.cancelled {
+            prepared_decoder = None;
+        }
+
+        if let Some(applied) = batch.applied {
+            let current = session.size();
+            if (applied.width, applied.height) != current {
+                // The replacement encoder is active and produced its first
+                // frame at `first_frame_id`. Wait for that boundary's keyframe
+                // before replacing the decoder; old frames keep playing until
+                // then. If Begin did not pre-open a matching decoder (for
+                // example an older Agent), start preparing one now.
+                pending_switch = Some(applied);
+                let matches = prepared_decoder
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.matches(applied.width, applied.height));
+                if !matches {
+                    prepared_decoder = Some(spawn_decoder_preparation(&session, applied));
+                }
+            } else {
+                // Only FPS/bitrate changed. The H.264 decoder is independent of
+                // both, so update the pacing hint and keep the stream alive.
+                current_fps = applied.fps.max(1);
+                pending_switch = None;
+                prepared_decoder = None;
+            }
+        }
+
         if handle_commands(&mut session, &commands) {
             return;
         }
@@ -481,120 +703,147 @@ fn render_loop(
         }
 
         let now = Instant::now();
-        let mut frames = batch.frames;
-        let mut reset = batch.reset;
-
-        // uulan's hot-resize handoff: frames before the replacement encoder's
-        // first id belong to the old decoder and are discarded. Rebuild only
-        // the decoder when that exact boundary's keyframe arrives; the D3D11
-        // swap chain stays alive and the last picture remains visible.
-        if let Some(switch) = pending_switch {
-            if let Some(first_id) = switch.first_frame_id {
-                let before = frames.len();
-                frames.retain(|queued| frame_at_or_after(queued.frame.id, first_id));
-                stats.dropped = stats
-                    .dropped
-                    .saturating_add((before.saturating_sub(frames.len())) as u64);
-                if frames.is_empty() {
-                    continue;
-                }
-                if !frames[0].frame.key {
-                    let Some(key) = frames.iter().position(|queued| queued.frame.key) else {
-                        stats.dropped = stats.dropped.saturating_add(frames.len() as u64);
-                        frames.clear();
-                        request_keyframe(&backend, session_id, &mut last_keyframe_request);
-                        continue;
-                    };
-                    stats.dropped = stats.dropped.saturating_add(key as u64);
-                    frames.drain(..key);
-                }
-                if let Err(error) = session.reconfigure(switch.width, switch.height, switch.fps) {
-                    let _ = hive_service::logging::append_startup_event(
-                        "error",
-                        "render",
-                        &format!(
-                            "reconfigure decoder for {}x{}@{}: {error:#}",
-                            switch.width, switch.height, switch.fps
-                        ),
-                    );
-                    stats.dropped = stats.dropped.saturating_add(frames.len() as u64);
-                    frames.clear();
-                    request_keyframe(&backend, session_id, &mut last_keyframe_request);
-                    continue;
-                }
-                current_fps = switch.fps.max(1);
-                skip_until_key = false;
-                last_keyframe_request = None;
-                reset = false;
-                stats = StatsAccum::default();
-                pending_switch = None;
-            } else {
-                pending_switch = None;
-            }
-        }
-
-        if reset {
-            session.flush();
-            if let Some(key) = frames.iter().position(|queued| queued.frame.key) {
-                stats.dropped = stats.dropped.saturating_add(key as u64);
-                frames.drain(..key);
-                skip_until_key = false;
-            } else {
-                stats.dropped = stats.dropped.saturating_add(frames.len() as u64);
-                frames.clear();
-                session.flush();
-                skip_until_key = true;
-                request_keyframe(&backend, session_id, &mut last_keyframe_request);
-            }
-        }
-
-        if !frames.is_empty() {
-            match plan_catch_up(&frames, current_fps, now) {
-                CatchUp::DecodeAll => {}
-                CatchUp::DropBefore(index) => {
-                    stats.dropped = stats.dropped.saturating_add(index as u64);
-                    frames.drain(..index);
-                    session.flush();
-                }
-                CatchUp::ResetAndRequestKeyframe => {
-                    stats.dropped = stats.dropped.saturating_add(frames.len() as u64);
-                    frames.clear();
-                    session.flush();
-                    skip_until_key = true;
-                    request_keyframe(&backend, session_id, &mut last_keyframe_request);
-                }
-            }
-        }
-
+        let frames = batch.frames;
+        let reset = batch.reset;
         let mut newest: Option<(hive_media::decoder::Decoded, u64)> = None;
-        for queued in frames {
-            stats.bytes = stats.bytes.saturating_add(queued.frame.data.len() as u64);
-            if skip_until_key {
-                if !queued.frame.key {
-                    stats.dropped = stats.dropped.saturating_add(1);
-                    continue;
+
+        if let Some(switch) = pending_switch {
+            // Split at the replacement encoder's first id. Frames before it
+            // still belong to the old decoder and are rendered normally; frames
+            // after it cannot be decoded until the new keyframe arrives.
+            let (mut old_frames, mut new_frames) = match switch.first_frame_id {
+                Some(first_id) => {
+                    let split = frames
+                        .partition_point(|queued| !frame_at_or_after(queued.frame.id, first_id));
+                    let mut old_frames = frames;
+                    let new_frames = old_frames.split_off(split);
+                    (old_frames, new_frames)
                 }
-                skip_until_key = false;
-                session.flush();
+                None => (Vec::new(), frames),
+            };
+
+            if !old_frames.is_empty() || reset {
+                apply_catch_up(
+                    &mut old_frames,
+                    reset,
+                    current_fps,
+                    now,
+                    &mut session,
+                    &mut skip_until_key,
+                    &mut stats,
+                    &backend,
+                    session_id,
+                    &mut last_keyframe_request,
+                );
+                if !old_frames.is_empty() {
+                    newest = decode_frames(
+                        &mut session,
+                        old_frames,
+                        &mut skip_until_key,
+                        &mut stats,
+                        &backend,
+                        session_id,
+                        &mut last_keyframe_request,
+                    );
+                }
             }
-            match session.decode(&queued.frame.data, queued.frame.id) {
-                Ok(Some(decoded)) => {
-                    // Decode the whole batch to keep the reference chain, but
-                    // present only the newest picture once. This is uulan's
-                    // render-thread batching policy and avoids a Present per
-                    // stale frame when the viewer briefly falls behind.
-                    newest = Some((decoded, queued.frame.capture_us));
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    stats.dropped = stats.dropped.saturating_add(1);
-                    session.flush();
-                    skip_until_key = true;
-                    newest = None;
+
+            if !new_frames.is_empty() {
+                let key_index = new_frames.iter().position(|queued| queued.frame.key);
+                if let Some(key_index) = key_index {
+                    if key_index > 0 {
+                        stats.dropped = stats.dropped.saturating_add(key_index as u64);
+                        new_frames.drain(..key_index);
+                    }
+                    let prepared = prepared_decoder
+                        .take()
+                        .filter(|prepared| prepared.matches(switch.width, switch.height));
+                    let installed = match prepared {
+                        Some(prepared) => match prepared.finish() {
+                            Ok(decoder) => {
+                                session.install_decoder(
+                                    decoder,
+                                    switch.width,
+                                    switch.height,
+                                    switch.fps,
+                                );
+                                Ok(())
+                            }
+                            Err(error) => {
+                                let _ = hive_service::logging::append_startup_event(
+                                    "warn",
+                                    "render",
+                                    &format!("prepared decoder failed; retrying inline: {error}"),
+                                );
+                                session
+                                    .reconfigure(switch.width, switch.height, switch.fps)
+                                    .map_err(|error| format!("{error:#}"))
+                            }
+                        },
+                        None => session
+                            .reconfigure(switch.width, switch.height, switch.fps)
+                            .map_err(|error| format!("{error:#}")),
+                    };
+                    match installed {
+                        Ok(()) => {
+                            current_fps = switch.fps.max(1);
+                            skip_until_key = false;
+                            last_keyframe_request = None;
+                            stats = StatsAccum::default();
+                            pending_switch = None;
+                            newest = decode_frames(
+                                &mut session,
+                                new_frames,
+                                &mut skip_until_key,
+                                &mut stats,
+                                &backend,
+                                session_id,
+                                &mut last_keyframe_request,
+                            );
+                        }
+                        Err(error) => {
+                            let _ = hive_service::logging::append_startup_event(
+                                "error",
+                                "render",
+                                &format!(
+                                    "reconfigure decoder for {}x{}@{}: {error}",
+                                    switch.width, switch.height, switch.fps
+                                ),
+                            );
+                            stats.dropped = stats.dropped.saturating_add(new_frames.len() as u64);
+                            request_keyframe(&backend, session_id, &mut last_keyframe_request);
+                        }
+                    }
+                } else {
+                    stats.dropped = stats.dropped.saturating_add(new_frames.len() as u64);
                     request_keyframe(&backend, session_id, &mut last_keyframe_request);
                 }
             }
+        } else {
+            let mut frames = frames;
+            apply_catch_up(
+                &mut frames,
+                reset,
+                current_fps,
+                now,
+                &mut session,
+                &mut skip_until_key,
+                &mut stats,
+                &backend,
+                session_id,
+                &mut last_keyframe_request,
+            );
+            newest = decode_frames(
+                &mut session,
+                frames,
+                &mut skip_until_key,
+                &mut stats,
+                &backend,
+                session_id,
+                &mut last_keyframe_request,
+            );
         }
+
         if let Some((decoded, capture_us)) = newest.as_ref() {
             if session.draw_decoded(decoded).is_ok() {
                 stats.frames = stats.frames.saturating_add(1);
@@ -681,9 +930,9 @@ mod tests {
         assert!(state.frames.front().unwrap().frame.key);
     }
     #[test]
-    fn stream_switch_holds_frames_and_preserves_the_encoder_boundary() {
+    fn stream_switch_keeps_old_frames_flowing_and_preserves_the_encoder_boundary() {
         let video = VideoSession::new();
-        video.begin_stream_switch();
+        video.begin_stream_switch(1280, 720, 60);
         for (id, key) in [
             (7, false),
             (8, false),
@@ -698,7 +947,24 @@ mod tests {
                 data: vec![id as u8],
             });
         }
-        assert!(video.wait_batch(Duration::ZERO).frames.is_empty());
+        let batch = video.wait_batch(Duration::ZERO);
+        let ids: Vec<u32> = batch.frames.iter().map(|queued| queued.frame.id).collect();
+        assert_eq!(
+            ids,
+            vec![7, 8, 99, 100, 101],
+            "begin_stream_switch must not freeze the old stream"
+        );
+        assert_eq!(
+            batch.preparing,
+            Some(StreamConfig {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                first_frame_id: None,
+            })
+        );
+        assert!(batch.applied.is_none());
+
         let config = StreamConfig {
             width: 1280,
             height: 720,
@@ -706,16 +972,32 @@ mod tests {
             first_frame_id: Some(99),
         };
         video.apply_stream_switch(config);
-        assert_eq!(video.take_stream_config(), Some(config));
-        let batch = video.wait_batch(Duration::from_millis(1));
-        let ids: Vec<u32> = batch.frames.iter().map(|queued| queued.frame.id).collect();
-        assert_eq!(ids, vec![7, 8, 99, 100, 101]);
-        let kept: Vec<u32> = ids
-            .into_iter()
-            .filter(|id| frame_at_or_after(*id, 99))
-            .collect();
-        assert_eq!(kept, vec![99, 100, 101]);
+        let applied = video.wait_batch(Duration::ZERO);
+        assert_eq!(applied.applied, Some(config));
+        assert!(applied.frames.is_empty());
+
+        let split = ids
+            .iter()
+            .position(|id| frame_at_or_after(*id, 99))
+            .expect("new encoder boundary");
+        assert_eq!(&ids[..split], &[7, 8]);
+        assert_eq!(&ids[split..], &[99, 100, 101]);
         assert!(frame_at_or_after(0, u32::MAX));
+    }
+
+    #[test]
+    fn canceling_a_stream_switch_discards_only_the_preparation() {
+        let video = VideoSession::new();
+        video.begin_stream_switch(1280, 720, 60);
+        let preparing = video.wait_batch(Duration::ZERO);
+        assert!(preparing.preparing.is_some());
+
+        video.begin_stream_switch(1280, 720, 60);
+        video.cancel_stream_switch();
+        let cancelled = video.wait_batch(Duration::ZERO);
+        assert!(cancelled.cancelled);
+        assert!(cancelled.preparing.is_none());
+        assert!(cancelled.applied.is_none());
     }
 
     #[test]

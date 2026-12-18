@@ -351,7 +351,7 @@ async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display()
         );
         let recorded = events.lock().unwrap().clone();
         assert_eq!(recorded.len(), 2);
-        assert!(matches!(recorded[0], (id, StreamSwitch::Begin) if id == session));
+        assert!(matches!(recorded[0], (id, StreamSwitch::Begin { .. }) if id == session));
         assert!(matches!(
             recorded[1],
             (id, StreamSwitch::Applied { negotiated, first_frame_id })
