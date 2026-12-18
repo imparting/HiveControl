@@ -2,6 +2,7 @@ pub mod connections;
 pub mod model;
 pub mod theme;
 pub mod view;
+pub mod workspaces;
 
 #[cfg(windows)]
 mod instance;
@@ -36,7 +37,10 @@ impl AssetSource for AppAssets {
     }
 }
 
-pub fn run(model: UiModel) -> anyhow::Result<()> {
+pub fn run(mut model: UiModel) -> anyhow::Result<()> {
+    if let Some(dark) = theme::load_dark_preference() {
+        model.dark = dark;
+    }
     #[cfg(windows)]
     let _instance = match crate::instance::acquire()? {
         crate::instance::Acquired::Primary(guard) => guard,
@@ -67,6 +71,8 @@ mod asset_tests {
             "icons/monitor.svg",
             "icons/screen-share.svg",
             "icons/users.svg",
+            "icons/sun.svg",
+            "icons/moon.svg",
         ] {
             assert!(
                 AppAssets.load(path).unwrap().is_some(),

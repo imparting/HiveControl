@@ -7,7 +7,7 @@ use hive_input::{CaptureMode, CaptureRect, HostHotkey, HostInputCapture, HostInp
 use hive_protocol::input::InputEvent;
 use hive_protocol::sink::{SinkSelection, SinkStatus};
 use hive_protocol::video::VideoProfile;
-use hive_protocol::SessionId;
+use hive_protocol::{AgentId, SessionId};
 use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
 use hive_transport::client::normalize_agent_address;
@@ -15,10 +15,10 @@ use hive_transport::host::MouseRoute;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, DrawTextW, EndPaint, FillRect, GetStockObject, GetSysColorBrush,
-    InvalidateRect, SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, COLOR_WINDOW,
-    DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH,
-    HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetDC, GetStockObject, GetSysColorBrush, InvalidateRect, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, BLACK_BRUSH, COLOR_WINDOW, DEFAULT_GUI_FONT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -34,8 +34,8 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::backend::{
-    spawn_backend, CommandSender, ConnectRequest, ConsoleCommand, ConsoleEvent, EventReceiver,
-    GroupInfo, SessionInfo,
+    spawn_backend, CommandSender, ConnectRequest, ConsoleCommand, ConsoleEvent, ConsoleLaunch,
+    EventReceiver, GroupInfo, SessionInfo,
 };
 use crate::render::{RenderWorker, VideoHub, VideoMetrics};
 
@@ -43,6 +43,7 @@ const WINDOW_CLASS: windows::core::PCWSTR = w!("HiveControlConsole");
 const TILE_CLASS: windows::core::PCWSTR = w!("HiveControlVideoTile");
 const CONNECT_DIALOG_CLASS: windows::core::PCWSTR = w!("HiveControlConnectDialog");
 const STATUS_CLASS: windows::core::PCWSTR = w!("HiveControlTileStatus");
+const NOTICE_CLASS: windows::core::PCWSTR = w!("HiveControlDisconnectNotice");
 const STATUS_BACKGROUND_KEY: COLORREF = COLORREF(0);
 const STATUS_SHADOW_COLOR: COLORREF = COLORREF(0x0020_2020);
 const WM_APP_BACKEND: u32 = WM_APP + 1;
@@ -51,9 +52,17 @@ const WM_APP_CONNECT_SUBMIT: u32 = WM_APP + 3;
 const WM_APP_CONNECT_DIALOG_CLOSED: u32 = WM_APP + 4;
 const TIMER_INPUT: usize = 1;
 
-const ID_LAYOUT_1: usize = 1001;
-const ID_LAYOUT_4: usize = 1004;
-const ID_LAYOUT_9: usize = 1009;
+const ID_LAYOUT_ONE: usize = 1001;
+const ID_LAYOUT_TWO: usize = 1002;
+const ID_LAYOUT_THREE_LEFT: usize = 1003;
+const ID_LAYOUT_THREE_RIGHT: usize = 1004;
+const ID_LAYOUT_FOUR: usize = 1005;
+const ID_LAYOUT_FOUR_LEFT: usize = 1006;
+const ID_LAYOUT_FOUR_RIGHT: usize = 1007;
+const ID_LAYOUT_SIX_WIDE: usize = 1008;
+const ID_LAYOUT_SIX_TALL: usize = 1009;
+const ID_LAYOUT_EIGHT: usize = 1010;
+const ID_LAYOUT_NINE: usize = 1011;
 const ID_FOCUS_SINGLE: usize = 2001;
 const ID_FOCUS_BROADCAST: usize = 2002;
 const ID_GLOBAL_MIRROR: usize = 2003;
@@ -90,7 +99,10 @@ const ID_CONNECT_ADDRESS_EDIT: i32 = 8001;
 const ID_CONNECT_PASSWORD_EDIT: i32 = 8002;
 
 struct Tile {
-    info: SessionInfo,
+    label: String,
+    session: Option<SessionId>,
+    info: Option<SessionInfo>,
+    placeholder: Option<String>,
     stream_generation: u64,
     hwnd: HWND,
     status_hwnd: HWND,
@@ -107,14 +119,23 @@ pub struct ConsoleState {
     mouse_route: MouseRoute,
     input: HostInputCapture,
     primary_rect: CaptureRect,
-    tiles: BTreeMap<SessionId, Tile>,
-    by_control_id: HashMap<usize, SessionId>,
+    tiles: BTreeMap<usize, Tile>,
+    by_control_id: HashMap<usize, usize>,
     next_control_id: usize,
-    order: Vec<SessionId>,
+    next_slot: usize,
+    /// Maps a visual slot to the index in the launch's unique session list.
+    slot_bindings: Vec<Option<usize>>,
+    /// Stable Agent id expected for each unique launch session (if known).
+    expected_agents: Vec<Option<AgentId>>,
+    keep_disconnected_slots: bool,
+    title_base: String,
     layout: Layout,
     mode: InputMode,
     focused: Option<SessionId>,
+    focused_tile: Option<usize>,
     zoomed: Option<SessionId>,
+    zoomed_tile: Option<usize>,
+    notice_hwnd: HWND,
     last_error: Option<String>,
     sink_status: HashMap<SessionId, SinkStatus>,
     last_stats_refresh: Instant,
@@ -132,17 +153,36 @@ pub struct ConsoleState {
 }
 
 pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
+    run_launch(initial.map(ConsoleLaunch::single))
+}
+
+/// Opens the native control window for a single device or for a saved
+/// workbench. Workbench slots may reference the same unique Agent session;
+/// those slots receive mirrored frame copies from one connection.
+pub fn run_launch(initial: Option<ConsoleLaunch>) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     register_classes(hinst)?;
 
+    let initial_title = initial
+        .as_ref()
+        .map(|launch| launch.title.clone())
+        .unwrap_or_else(|| "HiveControl 控制台".into());
+    let initial_layout = initial
+        .as_ref()
+        .map(|launch| launch.layout)
+        .unwrap_or(Layout::One);
+    let keep_disconnected_slots = initial
+        .as_ref()
+        .is_some_and(|launch| launch.keep_disconnected_slots);
+
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             WINDOW_CLASS,
-            &HSTRING::from("HiveControl 控制台"),
+            &HSTRING::from(initial_title.as_str()),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             80,
             60,
@@ -202,11 +242,18 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         tiles: BTreeMap::new(),
         by_control_id: HashMap::new(),
         next_control_id: 1,
-        order: Vec::new(),
-        layout: Layout::One,
+        next_slot: 0,
+        slot_bindings: Vec::new(),
+        expected_agents: Vec::new(),
+        keep_disconnected_slots,
+        title_base: initial_title.clone(),
+        layout: initial_layout,
         mode: InputMode::Paused,
         focused: None,
+        focused_tile: None,
         zoomed: None,
+        zoomed_tile: None,
+        notice_hwnd: HWND::default(),
         last_error: None,
         sink_status: HashMap::new(),
         last_stats_refresh: Instant::now(),
@@ -225,14 +272,14 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
     unsafe {
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        (*state_ptr).create_notice_window();
         (*state_ptr).refresh_quality_menu();
+        if let Some(launch) = initial {
+            (*state_ptr).initialize_launch(launch);
+        }
         let _ = PostMessageW(hwnd, WM_APP_BACKEND, WPARAM(0), LPARAM(0));
         SetTimer(hwnd, TIMER_INPUT, 5, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
-    }
-
-    if let Some(request) = initial {
-        let _ = backend_send(&hwnd, ConsoleCommand::Connect(request));
     }
 
     let mut message = MSG::default();
@@ -250,17 +297,6 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn backend_send(hwnd: &HWND, command: ConsoleCommand) -> bool {
-    unsafe {
-        let pointer = GetWindowLongPtrW(*hwnd, GWLP_USERDATA) as *mut ConsoleState;
-        if pointer.is_null() {
-            false
-        } else {
-            (*pointer).backend.send(command).is_ok()
-        }
-    }
 }
 
 fn register_classes(hinst: HINSTANCE) -> Result<()> {
@@ -306,10 +342,20 @@ fn register_classes(hinst: HINSTANCE) -> Result<()> {
             lpszClassName: STATUS_CLASS,
             ..Default::default()
         };
+        let notice = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(disconnect_notice_wndproc),
+            hInstance: hinst,
+            hCursor: arrow,
+            hbrBackground: brush,
+            lpszClassName: NOTICE_CLASS,
+            ..Default::default()
+        };
         RegisterClassExW(&console) != 0
             && RegisterClassExW(&tile) != 0
             && RegisterClassExW(&dialog) != 0
             && RegisterClassExW(&status) != 0
+            && RegisterClassExW(&notice) != 0
     });
     if registered {
         Ok(())
@@ -330,9 +376,17 @@ fn install_menu(hwnd: HWND) -> Result<()> {
         let quality = CreatePopupMenu()?;
         let connection = CreatePopupMenu()?;
         for (id, label) in [
-            (ID_LAYOUT_1, "1 路"),
-            (ID_LAYOUT_4, "4 宫格"),
-            (ID_LAYOUT_9, "9 宫格"),
+            (ID_LAYOUT_ONE, "单屏"),
+            (ID_LAYOUT_TWO, "1:1 左右双屏"),
+            (ID_LAYOUT_THREE_LEFT, "1:[1/1] 左大右双"),
+            (ID_LAYOUT_THREE_RIGHT, "[1/1]:1 左双右大"),
+            (ID_LAYOUT_FOUR, "田字格 2×2"),
+            (ID_LAYOUT_FOUR_LEFT, "1:[1/1/1] 左大右三"),
+            (ID_LAYOUT_FOUR_RIGHT, "[1/1/1]:1 左三右大"),
+            (ID_LAYOUT_SIX_WIDE, "2 行 × 3 列 六宫格"),
+            (ID_LAYOUT_SIX_TALL, "3 行 × 2 列 六宫格"),
+            (ID_LAYOUT_EIGHT, "2 行 × 4 列 八宫格"),
+            (ID_LAYOUT_NINE, "3 行 × 3 列 九宫格"),
         ] {
             AppendMenuW(layout, MF_STRING, id, &HSTRING::from(label))?;
         }
@@ -427,16 +481,246 @@ fn install_menu(hwnd: HWND) -> Result<()> {
 }
 
 impl ConsoleState {
+    fn initialize_launch(&mut self, launch: ConsoleLaunch) {
+        let _ = hive_service::logging::append_startup_event(
+            "info",
+            "console",
+            &format!(
+                "launch title={:?} layout={:?} sessions={} slots={}",
+                launch.title,
+                launch.layout,
+                launch.sessions.len(),
+                launch.slots.len()
+            ),
+        );
+        self.layout = launch.layout;
+        self.keep_disconnected_slots = launch.keep_disconnected_slots;
+        self.title_base = launch.title.clone();
+        self.slot_bindings = launch.slots.iter().map(|slot| slot.session_index).collect();
+        self.expected_agents = launch
+            .sessions
+            .iter()
+            .map(|request| request.agent_id)
+            .collect();
+        self.next_slot = launch.slots.len();
+        for (slot, desc) in launch.slots.iter().enumerate() {
+            self.create_slot_tile(slot, desc.label.clone(), desc.note.clone());
+        }
+        let _ = self.backend.send(ConsoleCommand::SetLayout(launch.layout));
+        for request in launch.sessions {
+            let _ = self.backend.send(ConsoleCommand::Connect(request));
+        }
+        self.layout_tiles();
+        self.update_title();
+    }
+
+    fn create_notice_window(&mut self) {
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                // Keep the toast owned by the console, click-through and
+                // non-activating. It must never take focus from, or block
+                // clicks meant for, the console or another application.
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                NOTICE_CLASS,
+                &HSTRING::from(""),
+                WS_POPUP | WS_BORDER,
+                0,
+                0,
+                560,
+                48,
+                self.hwnd,
+                None,
+                hinst,
+                None,
+            )
+        };
+        if let Ok(hwnd) = hwnd {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            self.notice_hwnd = hwnd;
+        }
+    }
+
+    fn show_disconnect_notice(&self, text: &str) {
+        if self.notice_hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            // Do not interrupt work in another application. If the console is
+            // minimized/hidden, the persistent “已断开” tile status is enough.
+            if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                return;
+            }
+            let _ = SetWindowTextW(self.notice_hwnd, &HSTRING::from(text));
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut rect);
+            let width = ((rect.right - rect.left) - 40).clamp(360, 720);
+            let x = rect.left + ((rect.right - rect.left) - width) / 2;
+            let y = rect.top + 36;
+            // MoveWindow leaves the z-order untouched. Because the toast is
+            // owned by the console it stays above its owner, but never jumps
+            // above whichever application currently has focus.
+            let _ = MoveWindow(self.notice_hwnd, x, y, width, 48, false);
+            let _ = ShowWindow(self.notice_hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetTimer(self.notice_hwnd, 1, 8000, None);
+            let _ = InvalidateRect(self.notice_hwnd, None, true);
+        }
+    }
+
+    fn create_slot_tile(&mut self, slot: usize, label: String, note: Option<String>) -> bool {
+        if self.tiles.contains_key(&slot) {
+            return true;
+        }
+        let control_id = self.next_control_id;
+        self.next_control_id += 1;
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                TILE_CLASS,
+                &HSTRING::from(label.as_str()),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                0,
+                0,
+                10,
+                10,
+                self.hwnd,
+                HMENU(control_id as *mut _),
+                hinst,
+                None,
+            )
+        };
+        let Ok(hwnd) = hwnd else {
+            self.last_error = Some(format!("create video tile for {label}: {hwnd:?}"));
+            self.update_title();
+            return false;
+        };
+        let status_text = match note.as_deref() {
+            Some(note) if !note.is_empty() => format!("{label} · {note}"),
+            _ => format!("{label} · 等待连接"),
+        };
+        let status_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                STATUS_CLASS,
+                &HSTRING::from(status_text.as_str()),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                10,
+                22,
+                self.hwnd,
+                HMENU(control_id as *mut _),
+                hinst,
+                None,
+            )
+        };
+        let Ok(status_hwnd) = status_hwnd else {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            self.last_error = Some(format!(
+                "create tile status overlay for {label}: {status_hwnd:?}"
+            ));
+            self.update_title();
+            return false;
+        };
+        if let Err(error) = unsafe {
+            SetLayeredWindowAttributes(status_hwnd, STATUS_BACKGROUND_KEY, 0, LWA_COLORKEY)
+        } {
+            unsafe {
+                let _ = DestroyWindow(status_hwnd);
+                let _ = DestroyWindow(hwnd);
+            }
+            self.last_error = Some(format!(
+                "make tile status overlay transparent for {label}: {error}"
+            ));
+            self.update_title();
+            return false;
+        }
+        unsafe {
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            SendMessageW(status_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+        self.by_control_id.insert(control_id, slot);
+        self.tiles.insert(
+            slot,
+            Tile {
+                label,
+                session: None,
+                info: None,
+                placeholder: note,
+                stream_generation: 0,
+                hwnd,
+                status_hwnd,
+                renderer: None,
+                metrics: Arc::new(Mutex::new(VideoMetrics::default())),
+            },
+        );
+        true
+    }
+
+    fn remove_tile(&mut self, slot: usize) {
+        self.by_control_id.retain(|_, value| *value != slot);
+        if let Some(tile) = self.tiles.remove(&slot) {
+            drop(tile.renderer);
+            unsafe {
+                let _ = DestroyWindow(tile.status_hwnd);
+                let _ = DestroyWindow(tile.hwnd);
+            }
+        }
+    }
+
+    fn session_slots(&self, session: SessionId) -> Vec<usize> {
+        self.tiles
+            .iter()
+            .filter_map(|(slot, tile)| (tile.session == Some(session)).then_some(*slot))
+            .collect()
+    }
+
+    fn first_slot_for_session(&self, session: SessionId) -> Option<usize> {
+        self.tiles
+            .iter()
+            .find_map(|(slot, tile)| (tile.session == Some(session)).then_some(*slot))
+    }
+
+    fn len_for_layout(count: usize) -> Layout {
+        match count {
+            0 | 1 => Layout::One,
+            2 => Layout::Two,
+            3 => Layout::ThreeLeft,
+            4 => Layout::Four,
+            5 | 6 => Layout::SixWide,
+            7 | 8 => Layout::Eight,
+            _ => Layout::Nine,
+        }
+    }
+
     fn drain_backend(&mut self) {
         while let Ok(event) = self.backend_events.try_recv() {
             match event {
                 ConsoleEvent::SessionConnected(info) => {
+                    let _ = hive_service::logging::append_startup_event(
+                        "info",
+                        "console",
+                        &format!(
+                            "connected label={:?} session={:?} agent={:?} {}x{}@{}",
+                            info.label, info.session, info.agent, info.width, info.height, info.fps
+                        ),
+                    );
                     self.last_error = None;
                     self.occupied_request = None;
-                    self.add_session(info);
+                    self.bind_session(info);
                 }
                 ConsoleEvent::SessionUpdated(info) => self.update_session(info),
-                ConsoleEvent::SessionDisconnected(session) => self.remove_session(session),
+                ConsoleEvent::SessionDisconnected(session) => {
+                    self.handle_session_disconnected(session, None);
+                }
+                ConsoleEvent::SessionLost { session, reason } => {
+                    self.handle_session_disconnected(session, Some(reason));
+                }
                 ConsoleEvent::Policy {
                     layout,
                     mode,
@@ -447,8 +731,31 @@ impl ConsoleState {
                     self.layout = layout;
                     self.mode = mode;
                     self.focused = focused;
+                    if let Some(focused) = focused {
+                        let keep = self
+                            .focused_tile
+                            .and_then(|slot| self.tiles.get(&slot))
+                            .and_then(|tile| tile.session)
+                            == Some(focused);
+                        if !keep {
+                            self.focused_tile = self.first_slot_for_session(focused);
+                        }
+                    } else {
+                        self.focused_tile = None;
+                    }
                     self.zoomed = zoomed;
-                    self.order = sessions.iter().map(|session| session.session).collect();
+                    if let Some(zoomed) = zoomed {
+                        let keep = self
+                            .zoomed_tile
+                            .and_then(|slot| self.tiles.get(&slot))
+                            .and_then(|tile| tile.session)
+                            == Some(zoomed);
+                        if !keep {
+                            self.zoomed_tile = self.first_slot_for_session(zoomed);
+                        }
+                    } else {
+                        self.zoomed_tile = None;
+                    }
                     for info in sessions {
                         self.update_session(info);
                     }
@@ -471,9 +778,28 @@ impl ConsoleState {
                     self.update_title();
                 }
                 ConsoleEvent::Occupied(request) => {
+                    let reason = "目标已被其他主机占用";
+                    let _ = hive_service::logging::append_startup_event(
+                        "warn",
+                        "console",
+                        &format!("connect failed label={:?}: {reason}", request.label),
+                    );
+                    self.mark_connect_failure(&request, reason);
                     self.occupied_request = Some(request);
-                    self.last_error =
-                        Some("目标已被其他主机占用；可通过“连接 → 强制接管目标”处理".into());
+                    self.last_error = Some(format!("{reason}；可通过“连接 → 强制接管目标”处理"));
+                    self.update_title();
+                }
+                ConsoleEvent::ConnectFailed { request, reason } => {
+                    let _ = hive_service::logging::append_startup_event(
+                        "warn",
+                        "console",
+                        &format!(
+                            "connect failed label={:?} address={:?}: {reason}",
+                            request.label, request.address
+                        ),
+                    );
+                    self.mark_connect_failure(&request, &reason);
+                    self.last_error = Some(format!("连接 {} 失败：{reason}", request.label));
                     self.update_title();
                 }
                 ConsoleEvent::AlignmentResolved { kept } => {
@@ -498,7 +824,9 @@ impl ConsoleState {
                 ConsoleEvent::SinkStatus { session, status } => {
                     self.last_error = None;
                     self.sink_status.insert(session, status);
-                    self.refresh_tile_status(session);
+                    for slot in self.session_slots(session) {
+                        self.refresh_tile_status(slot);
+                    }
                     self.update_title();
                 }
                 ConsoleEvent::VideoProfileChanged(profile) => {
@@ -507,6 +835,11 @@ impl ConsoleState {
                     self.update_title();
                 }
                 ConsoleEvent::Error(error) => {
+                    let _ = hive_service::logging::append_startup_event(
+                        "warn",
+                        "console",
+                        &format!("command error: {error}"),
+                    );
                     self.last_error = Some(error);
                     self.update_title();
                 }
@@ -514,160 +847,184 @@ impl ConsoleState {
         }
     }
 
-    fn add_session(&mut self, info: SessionInfo) {
-        if self.tiles.contains_key(&info.session) {
+    fn mark_connect_failure(&mut self, request: &ConnectRequest, reason: &str) {
+        let mut targets = Vec::new();
+        if let Some(agent) = request.agent_id {
+            if let Some(index) = self
+                .expected_agents
+                .iter()
+                .position(|expected| *expected == Some(agent))
+            {
+                for (slot, binding) in self.slot_bindings.iter().enumerate() {
+                    if *binding == Some(index)
+                        && self
+                            .tiles
+                            .get(&slot)
+                            .is_some_and(|tile| tile.session.is_none())
+                    {
+                        targets.push(slot);
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            if let Some(slot) = self
+                .slot_bindings
+                .iter()
+                .enumerate()
+                .find_map(|(slot, binding)| {
+                    (binding.is_some()
+                        && self
+                            .tiles
+                            .get(&slot)
+                            .is_some_and(|tile| tile.session.is_none()))
+                    .then_some(slot)
+                })
+            {
+                targets.push(slot);
+            }
+        }
+        for slot in targets {
+            if let Some(tile) = self.tiles.get_mut(&slot) {
+                tile.placeholder = Some(format!("连接失败：{reason}"));
+                unsafe {
+                    let _ = InvalidateRect(tile.hwnd, None, true);
+                }
+            }
+            self.refresh_tile_status(slot);
+        }
+    }
+
+    fn bind_session(&mut self, info: SessionInfo) {
+        if !self.session_slots(info.session).is_empty() {
             self.update_session(info);
             return;
         }
-        let session = info.session;
-        let control_id = self.next_control_id;
-        self.next_control_id += 1;
-        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                TILE_CLASS,
-                &HSTRING::from(info.label.clone()),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0,
-                0,
-                10,
-                10,
-                self.hwnd,
-                HMENU(control_id as *mut _),
-                hinst,
-                None,
-            )
-        };
-        let Ok(hwnd) = hwnd else {
-            self.last_error = Some(format!("create video tile for {}: {:?}", info.label, hwnd));
-            self.update_title();
-            return;
-        };
-        let status_hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
-                STATUS_CLASS,
-                &HSTRING::from(info.label.clone()),
-                WS_CHILD | WS_VISIBLE,
-                0,
-                0,
-                10,
-                22,
-                self.hwnd,
-                HMENU(control_id as *mut _),
-                hinst,
-                None,
-            )
-        };
-        let Ok(status_hwnd) = status_hwnd else {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+        let mut targets = Vec::new();
+        for (index, expected) in self.expected_agents.iter().enumerate() {
+            if *expected == Some(info.agent) {
+                for (slot, binding) in self.slot_bindings.iter().enumerate() {
+                    if *binding == Some(index)
+                        && self
+                            .tiles
+                            .get(&slot)
+                            .is_some_and(|tile| tile.session.is_none())
+                    {
+                        targets.push(slot);
+                    }
+                }
             }
-            self.last_error = Some(format!(
-                "create tile status overlay for {}: {:?}",
-                info.label, status_hwnd
-            ));
-            self.update_title();
-            return;
-        };
-        let transparent = unsafe {
-            SetLayeredWindowAttributes(status_hwnd, STATUS_BACKGROUND_KEY, 0, LWA_COLORKEY)
-        };
-        if let Err(error) = transparent {
-            unsafe {
-                let _ = DestroyWindow(status_hwnd);
-                let _ = DestroyWindow(hwnd);
+        }
+        if targets.is_empty() {
+            if let Some(slot) = self
+                .slot_bindings
+                .iter()
+                .enumerate()
+                .find_map(|(slot, binding)| {
+                    (binding.is_some()
+                        && self
+                            .tiles
+                            .get(&slot)
+                            .is_some_and(|tile| tile.session.is_none()))
+                    .then_some(slot)
+                })
+            {
+                targets.push(slot);
             }
-            self.last_error = Some(format!(
-                "make tile status overlay transparent for {}: {error}",
-                info.label
-            ));
-            self.update_title();
-            return;
         }
-        unsafe {
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            SendMessageW(status_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        if targets.is_empty() {
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            self.slot_bindings.push(None);
+            if !self.create_slot_tile(slot, info.label.clone(), None) {
+                return;
+            }
+            targets.push(slot);
+            if self.tiles.len() > self.layout.capacity() {
+                let layout = Self::len_for_layout(self.tiles.len());
+                self.layout = layout;
+                let _ = self.backend.send(ConsoleCommand::SetLayout(layout));
+            }
         }
-        self.by_control_id.insert(control_id, info.session);
-        let stream_generation = info.stream_generation;
-        self.tiles.insert(
-            info.session,
-            Tile {
-                info,
-                stream_generation,
-                hwnd,
-                status_hwnd,
-                renderer: None,
-                metrics: Arc::new(Mutex::new(VideoMetrics::default())),
-            },
-        );
+        for slot in &targets {
+            if let Some(tile) = self.tiles.get_mut(slot) {
+                tile.label = info.label.clone();
+                tile.session = Some(info.session);
+                tile.info = Some(info.clone());
+                tile.placeholder = None;
+                clear_tile_placeholder(tile.hwnd);
+                tile.stream_generation = info.stream_generation;
+                if let Ok(mut metrics) = tile.metrics.lock() {
+                    *metrics = VideoMetrics::default();
+                }
+            }
+        }
+        for slot in &targets {
+            self.start_tile_renderer(*slot);
+            self.refresh_tile_status(*slot);
+        }
         if self.focused.is_none() {
-            self.focused = Some(self.tiles.keys().next().copied().unwrap());
-        }
-        let desired_layout = if self.tiles.len() == 1 {
-            Some(Layout::One)
-        } else if self.layout.capacity() < self.tiles.len() {
-            Some(if self.tiles.len() <= 4 {
-                Layout::Four
-            } else {
-                Layout::Nine
-            })
-        } else {
-            None
-        };
-        if let Some(layout) = desired_layout {
-            self.layout = layout;
-            let _ = self.backend.send(ConsoleCommand::SetLayout(layout));
+            if let Some(slot) = targets.first().copied() {
+                self.focus_tile(slot);
+            }
         }
         self.layout_tiles();
-        self.start_tile_renderer(session);
-        self.refresh_tile_status(session);
         self.update_title();
     }
 
     fn update_session(&mut self, info: SessionInfo) {
-        let session = info.session;
-        let Some(tile) = self.tiles.get_mut(&session) else {
-            self.add_session(info);
+        let slots = self.session_slots(info.session);
+        if slots.is_empty() {
+            self.bind_session(info);
             return;
-        };
-        let stream_changed = tile.stream_generation != info.stream_generation;
-        tile.info = info;
-        tile.stream_generation = tile.info.stream_generation;
-        if stream_changed {
-            // The render thread swaps only the decoder at the replacement
-            // encoder's first keyframe. Keep both its D3D11 swap chain and the
-            // shared metrics Arc alive; clear the values in place so the next
-            // measurement window is visible to this tile again.
-            if let Ok(mut metrics) = tile.metrics.lock() {
-                *metrics = VideoMetrics::default();
+        }
+        let mut needs_renderer = Vec::new();
+        for slot in &slots {
+            if let Some(tile) = self.tiles.get_mut(slot) {
+                let stream_changed = tile.stream_generation != info.stream_generation;
+                tile.label = info.label.clone();
+                tile.info = Some(info.clone());
+                tile.stream_generation = info.stream_generation;
+                if stream_changed {
+                    if let Ok(mut metrics) = tile.metrics.lock() {
+                        *metrics = VideoMetrics::default();
+                    }
+                }
+                if tile.renderer.is_none() {
+                    needs_renderer.push(*slot);
+                }
             }
         }
-        let needs_renderer = tile.renderer.is_none();
-        self.refresh_tile_status(session);
-        self.layout_tiles();
-        if needs_renderer {
-            self.start_tile_renderer(session);
+        for slot in needs_renderer {
+            self.start_tile_renderer(slot);
         }
+        for slot in slots {
+            self.refresh_tile_status(slot);
+        }
+        self.layout_tiles();
     }
 
-    fn start_tile_renderer(&mut self, session: SessionId) {
-        let Some(tile) = self.tiles.get(&session) else {
+    fn start_tile_renderer(&mut self, slot: usize) {
+        let Some(tile) = self.tiles.get(&slot) else {
             return;
         };
         if tile.renderer.is_some() {
             return;
         }
+        let Some(session) = tile.session else {
+            return;
+        };
+        let Some(info) = tile.info.as_ref() else {
+            return;
+        };
         let hwnd = tile.hwnd;
-        let width = tile.info.width;
-        let height = tile.info.height;
-        let fps = tile.info.fps;
-        let label = tile.info.label.clone();
+        let width = info.width;
+        let height = info.height;
+        let fps = info.fps;
+        let label = info.label.clone();
         let metrics = Arc::clone(&tile.metrics);
         let client = client_size(hwnd);
-        let video = self.video.session(session);
+        let video = self.video.subscribe(session);
         match RenderWorker::new(
             hwnd,
             client,
@@ -680,26 +1037,37 @@ impl ConsoleState {
             metrics,
         ) {
             Ok(worker) => {
-                if let Some(tile) = self.tiles.get_mut(&session) {
+                if let Some(tile) = self.tiles.get_mut(&slot) {
                     tile.renderer = Some(worker);
-                    // The tile's new swapchain can sit at the top of the
-                    // sibling Z-order; put the metrics bar back above it.
                     raise_child(tile.status_hwnd);
                 }
             }
             Err(error) => {
+                let _ = hive_service::logging::append_startup_event(
+                    "error",
+                    "console",
+                    &format!("create renderer for {label}: {error:#}"),
+                );
                 self.last_error = Some(format!("create renderer for {label}: {error:#}"));
                 self.update_title();
             }
         }
     }
 
-    fn refresh_tile_status(&self, session: SessionId) {
-        let Some(tile) = self.tiles.get(&session) else {
+    fn refresh_tile_status(&self, slot: usize) {
+        let Some(tile) = self.tiles.get(&slot) else {
             return;
         };
-        let metrics = tile.metrics.lock().unwrap().clone();
-        let text = tile_status_text(&tile.info, self.sink_status.get(&session), Some(&metrics));
+        let text = match (&tile.info, tile.session) {
+            (Some(info), Some(session)) => {
+                let metrics = tile.metrics.lock().unwrap().clone();
+                tile_status_text(info, self.sink_status.get(&session), Some(&metrics))
+            }
+            _ => {
+                let note = tile.placeholder.as_deref().unwrap_or("等待连接");
+                format!("{} · {note}", tile.label)
+            }
+        };
         unsafe {
             let _ = SetWindowTextW(tile.status_hwnd, &HSTRING::from(text));
         }
@@ -707,36 +1075,69 @@ impl ConsoleState {
     }
 
     fn refresh_all_tile_stats(&mut self) {
-        let sessions: Vec<SessionId> = self.tiles.keys().copied().collect();
-        for session in sessions {
-            self.refresh_tile_status(session);
+        let slots: Vec<usize> = self.tiles.keys().copied().collect();
+        for slot in slots {
+            self.refresh_tile_status(slot);
         }
         self.update_title();
     }
 
-    fn remove_session(&mut self, session: SessionId) {
+    fn handle_session_disconnected(&mut self, session: SessionId, reason: Option<String>) {
         self.video.close(session);
-        if let Some(tile) = self.tiles.remove(&session) {
-            let control_id = self
-                .by_control_id
-                .iter()
-                .find_map(|(id, value)| (*value == session).then_some(*id));
-            if let Some(id) = control_id {
-                self.by_control_id.remove(&id);
+        let slots = self.session_slots(session);
+        let label = slots
+            .first()
+            .and_then(|slot| self.tiles.get(slot))
+            .map(|tile| tile.label.clone())
+            .unwrap_or_else(|| "被控端".into());
+        if let Some(reason) = &reason {
+            let _ = hive_service::logging::append_startup_event(
+                "warn",
+                "console",
+                &format!("session lost label={label} session={session:?}: {reason}"),
+            );
+            self.last_error = Some(format!("被控端 {label} 已退出或连接断开：{reason}"));
+            self.show_disconnect_notice(&format!("被控端 {label} 已退出或连接断开"));
+        }
+        if self.keep_disconnected_slots {
+            for slot in slots {
+                if let Some(tile) = self.tiles.get_mut(&slot) {
+                    tile.renderer = None;
+                    tile.session = None;
+                    tile.info = None;
+                    tile.label = label.clone();
+                    tile.placeholder = Some("已断开".into());
+                    unsafe {
+                        let _ = InvalidateRect(tile.hwnd, None, true);
+                    }
+                    tile.stream_generation = 0;
+                    if let Ok(mut metrics) = tile.metrics.lock() {
+                        *metrics = VideoMetrics::default();
+                    }
+                }
+                self.refresh_tile_status(slot);
             }
-            drop(tile.renderer);
-            unsafe {
-                let _ = DestroyWindow(tile.status_hwnd);
-                let _ = DestroyWindow(tile.hwnd);
+        } else {
+            for slot in slots {
+                self.remove_tile(slot);
             }
         }
         if self.focused == Some(session) {
-            self.focused = self.tiles.keys().next().copied();
+            self.focused = None;
+            self.focused_tile = None;
+            if let Some(slot) = self
+                .tiles
+                .iter()
+                .find_map(|(slot, tile)| tile.session.map(|_| *slot))
+            {
+                self.focus_tile(slot);
+            }
         }
         if self.zoomed == Some(session) {
             self.zoomed = None;
+            self.zoomed_tile = None;
         }
-        if self.tiles.len() == 1 && self.layout != Layout::One {
+        if !self.keep_disconnected_slots && self.tiles.len() == 1 && self.layout != Layout::One {
             self.layout = Layout::One;
             let _ = self.backend.send(ConsoleCommand::SetLayout(Layout::One));
         }
@@ -749,49 +1150,51 @@ impl ConsoleState {
         let (width, height) = client_size(self.hwnd);
         let width = width.max(1) as i32;
         let height = height.max(1) as i32;
-        if let Some(zoomed) = self.zoomed {
-            for (session, tile) in &self.tiles {
-                let show = *session == zoomed;
-                unsafe {
-                    let _ = ShowWindow(tile.hwnd, if show { SW_SHOW } else { SW_HIDE });
-                    let _ = ShowWindow(tile.status_hwnd, if show { SW_SHOW } else { SW_HIDE });
+        if self.zoomed.is_some() {
+            let active = self
+                .zoomed_tile
+                .filter(|slot| self.tiles.contains_key(slot))
+                .or_else(|| {
+                    self.zoomed
+                        .and_then(|session| self.first_slot_for_session(session))
+                });
+            if let Some(active) = active {
+                for (slot, tile) in &self.tiles {
+                    let show = *slot == active;
+                    unsafe {
+                        let _ = ShowWindow(tile.hwnd, if show { SW_SHOW } else { SW_HIDE });
+                        let _ = ShowWindow(tile.status_hwnd, if show { SW_SHOW } else { SW_HIDE });
+                    }
+                    if show {
+                        move_child(tile.hwnd, 0, 0, width, height);
+                        move_child(tile.status_hwnd, 0, 0, width, 24);
+                        raise_child(tile.status_hwnd);
+                    }
                 }
-                if show {
-                    move_child(tile.hwnd, 0, 0, width, height);
-                    move_child(tile.status_hwnd, 0, 0, width, 24);
-                    raise_child(tile.status_hwnd);
-                }
+                self.resize_visible_decoders();
+                self.update_input_rect();
+                return;
             }
-            self.resize_visible_decoders();
-            self.update_input_rect();
-            return;
         }
 
-        let columns = i32::from(self.layout.rows_cols().1);
-        let rows = i32::from(self.layout.rows_cols().0);
-        let cell_w = width / columns;
-        let cell_h = height / rows;
-        let visible: Vec<SessionId> = self
-            .order
-            .iter()
-            .copied()
-            .filter(|session| self.tiles.contains_key(session))
-            .take(self.layout.capacity())
-            .collect();
-        for (session, tile) in &self.tiles {
-            let position = visible.iter().position(|candidate| *candidate == *session);
-            let show = position.is_some();
+        let rects = layout_slot_rects(self.layout, width, height);
+        for (slot, tile) in &self.tiles {
+            let Some(rect) = rects.get(*slot) else {
+                unsafe {
+                    let _ = ShowWindow(tile.hwnd, SW_HIDE);
+                    let _ = ShowWindow(tile.status_hwnd, SW_HIDE);
+                }
+                continue;
+            };
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
             unsafe {
-                let _ = ShowWindow(tile.hwnd, if show { SW_SHOW } else { SW_HIDE });
-                let _ = ShowWindow(tile.status_hwnd, if show { SW_SHOW } else { SW_HIDE });
+                let _ = ShowWindow(tile.hwnd, SW_SHOW);
+                let _ = ShowWindow(tile.status_hwnd, SW_SHOW);
             }
-            if let Some(position) = position {
-                let column = position as i32 % columns;
-                let row = position as i32 / columns;
-                move_child(tile.hwnd, column * cell_w, row * cell_h, cell_w, cell_h);
-                move_child(tile.status_hwnd, column * cell_w, row * cell_h, cell_w, 24);
-                raise_child(tile.status_hwnd);
-            }
+            move_child(tile.hwnd, rect.left, rect.top, w, h);
+            move_child(tile.status_hwnd, rect.left, rect.top, w, 24);
+            raise_child(tile.status_hwnd);
         }
         self.resize_visible_decoders();
         self.update_input_rect();
@@ -805,26 +1208,50 @@ impl ConsoleState {
             }
         }
     }
-    fn focus_session(&mut self, session: SessionId) {
-        if self.tiles.contains_key(&session) {
-            self.focused = Some(session);
-            self.backend.send(ConsoleCommand::Focus(session)).ok();
+
+    fn focus_tile(&mut self, slot: usize) {
+        let Some(session) = self.tiles.get(&slot).and_then(|tile| tile.session) else {
+            return;
+        };
+        let changed = self.focused != Some(session) || self.focused_tile != Some(slot);
+        self.focused = Some(session);
+        self.focused_tile = Some(slot);
+        if changed {
+            let _ = self.backend.send(ConsoleCommand::Focus(session));
             self.update_input_rect();
             self.sync_input_capture();
             self.update_title();
         }
     }
 
+    fn focus_session(&mut self, session: SessionId) {
+        if let Some(slot) = self.first_slot_for_session(session) {
+            self.focus_tile(slot);
+        }
+    }
+
+    fn focused_tile_key(&self) -> Option<usize> {
+        self.focused_tile
+            .filter(|slot| {
+                self.tiles
+                    .get(slot)
+                    .and_then(|tile| tile.info.as_ref())
+                    .is_some()
+            })
+            .or_else(|| {
+                self.focused
+                    .and_then(|session| self.first_slot_for_session(session))
+            })
+    }
+
     fn update_input_rect(&mut self) {
         let rect = if self.mode == InputMode::GlobalBroadcast {
             self.primary_rect
-        } else if let Some(session) = self.focused {
-            self.tiles
-                .get(&session)
+        } else {
+            self.focused_tile_key()
+                .and_then(|slot| self.tiles.get(&slot))
                 .map(tile_input_rect)
                 .unwrap_or(self.primary_rect)
-        } else {
-            self.primary_rect
         };
         self.input.set_rect(rect);
     }
@@ -850,7 +1277,10 @@ impl ConsoleState {
     }
 
     fn mouse_area_rect(&self) -> RECT {
-        if let Some(tile) = self.focused.and_then(|session| self.tiles.get(&session)) {
+        if let Some(tile) = self
+            .focused_tile_key()
+            .and_then(|slot| self.tiles.get(&slot))
+        {
             let rect = tile_input_rect(tile);
             return RECT {
                 left: rect.left,
@@ -997,17 +1427,19 @@ impl ConsoleState {
     }
 
     fn on_tile_mouse(&mut self, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
-        let Some((session, video)) = self
-            .tiles
-            .iter()
-            .find(|(_, tile)| tile.hwnd == hwnd)
-            .map(|(session, tile)| (*session, (tile.info.width, tile.info.height)))
-        else {
+        let Some((slot, session, video)) = self.tiles.iter().find_map(|(slot, tile)| {
+            if tile.hwnd != hwnd {
+                return None;
+            }
+            let session = tile.session?;
+            let info = tile.info.as_ref()?;
+            Some((*slot, session, (info.width, info.height)))
+        }) else {
             return;
         };
 
-        if message == WM_LBUTTONDOWN && self.focused != Some(session) {
-            self.focus_session(session);
+        if message == WM_LBUTTONDOWN && self.focused_tile != Some(slot) {
+            self.focus_tile(slot);
         }
         // In global-mirror modes the low-level hook is the single source of
         // mouse events for the whole desktop; forwarding tile messages too
@@ -1188,9 +1620,9 @@ impl ConsoleState {
                     self.command(ID_GLOBAL_MIRROR)
                 }
                 HostInputEvent::Hotkey(HostHotkey::Pause) => self.command(ID_PAUSE),
-                HostInputEvent::Hotkey(HostHotkey::LayoutOne) => self.command(ID_LAYOUT_1),
-                HostInputEvent::Hotkey(HostHotkey::LayoutFour) => self.command(ID_LAYOUT_4),
-                HostInputEvent::Hotkey(HostHotkey::LayoutNine) => self.command(ID_LAYOUT_9),
+                HostInputEvent::Hotkey(HostHotkey::LayoutOne) => self.command(ID_LAYOUT_ONE),
+                HostInputEvent::Hotkey(HostHotkey::LayoutFour) => self.command(ID_LAYOUT_FOUR),
+                HostInputEvent::Hotkey(HostHotkey::LayoutNine) => self.command(ID_LAYOUT_NINE),
                 HostInputEvent::Hotkey(HostHotkey::FocusNext) => self.cycle_focus(true),
                 HostInputEvent::Hotkey(HostHotkey::FocusPrevious) => self.cycle_focus(false),
                 HostInputEvent::Input(event) => self.dispatch_input(event),
@@ -1201,12 +1633,14 @@ impl ConsoleState {
     }
 
     fn cycle_focus(&mut self, forward: bool) {
-        let sessions: Vec<SessionId> = self
-            .order
-            .iter()
-            .copied()
-            .filter(|session| self.tiles.contains_key(session))
-            .collect();
+        let mut sessions: Vec<SessionId> = Vec::new();
+        for tile in self.tiles.values() {
+            if let Some(session) = tile.session {
+                if !sessions.contains(&session) {
+                    sessions.push(session);
+                }
+            }
+        }
         if sessions.is_empty() {
             return;
         }
@@ -1262,9 +1696,14 @@ impl ConsoleState {
 
     fn update_title(&self) {
         let focus = self
-            .focused
-            .and_then(|session| self.tiles.get(&session))
-            .map(|tile| tile.info.label.as_str())
+            .focused_tile_key()
+            .and_then(|slot| self.tiles.get(&slot))
+            .map(|tile| {
+                tile.info
+                    .as_ref()
+                    .map(|info| info.label.as_str())
+                    .unwrap_or(tile.label.as_str())
+            })
             .unwrap_or("无焦点");
         let status = self.last_error.as_deref().unwrap_or("就绪");
         let quality = video_quality_name(self.video_profile_override);
@@ -1298,7 +1737,8 @@ impl ConsoleState {
             })
             .unwrap_or_else(|| "未知".to_owned());
         let title = format!(
-            "HiveControl 控制台 — {} — 画质:{} — {} — 分组:{} — Sink:{} — {}",
+            "{} — {} — 画质:{} — {} — 分组:{} — Sink:{} — {}",
+            self.title_base,
             mode_name(self.mode),
             quality,
             focus,
@@ -1313,14 +1753,31 @@ impl ConsoleState {
 
     fn command(&mut self, id: usize) {
         match id {
-            ID_LAYOUT_1 => {
-                let _ = self.backend.send(ConsoleCommand::SetLayout(Layout::One));
-            }
-            ID_LAYOUT_4 => {
-                let _ = self.backend.send(ConsoleCommand::SetLayout(Layout::Four));
-            }
-            ID_LAYOUT_9 => {
-                let _ = self.backend.send(ConsoleCommand::SetLayout(Layout::Nine));
+            ID_LAYOUT_ONE
+            | ID_LAYOUT_TWO
+            | ID_LAYOUT_THREE_LEFT
+            | ID_LAYOUT_THREE_RIGHT
+            | ID_LAYOUT_FOUR
+            | ID_LAYOUT_FOUR_LEFT
+            | ID_LAYOUT_FOUR_RIGHT
+            | ID_LAYOUT_SIX_WIDE
+            | ID_LAYOUT_SIX_TALL
+            | ID_LAYOUT_EIGHT
+            | ID_LAYOUT_NINE => {
+                let layout = match id {
+                    ID_LAYOUT_ONE => Layout::One,
+                    ID_LAYOUT_TWO => Layout::Two,
+                    ID_LAYOUT_THREE_LEFT => Layout::ThreeLeft,
+                    ID_LAYOUT_THREE_RIGHT => Layout::ThreeRight,
+                    ID_LAYOUT_FOUR => Layout::Four,
+                    ID_LAYOUT_FOUR_LEFT => Layout::FourLeft,
+                    ID_LAYOUT_FOUR_RIGHT => Layout::FourRight,
+                    ID_LAYOUT_SIX_WIDE => Layout::SixWide,
+                    ID_LAYOUT_SIX_TALL => Layout::SixTall,
+                    ID_LAYOUT_EIGHT => Layout::Eight,
+                    _ => Layout::Nine,
+                };
+                let _ = self.backend.send(ConsoleCommand::SetLayout(layout));
             }
             ID_FOCUS_SINGLE => {
                 self.mode = InputMode::FocusSingle;
@@ -1382,12 +1839,22 @@ impl ConsoleState {
                 self.update_title();
             }
             ID_ZOOM => {
-                if let Some(session) = self.focused {
-                    let _ = self.backend.send(ConsoleCommand::Zoom(Some(session)));
+                if let Some(slot) = self.focused_tile_key() {
+                    if let Some(session) = self.tiles.get(&slot).and_then(|tile| tile.session) {
+                        self.zoomed = Some(session);
+                        self.zoomed_tile = Some(slot);
+                        let _ = self.backend.send(ConsoleCommand::Zoom(Some(session)));
+                        self.layout_tiles();
+                        self.update_title();
+                    }
                 }
             }
             ID_CLEAR_ZOOM => {
+                self.zoomed = None;
+                self.zoomed_tile = None;
                 let _ = self.backend.send(ConsoleCommand::Zoom(None));
+                self.layout_tiles();
+                self.update_title();
             }
             ID_SINK_SOFTWARE => self.set_sink(SinkSelection::Software),
             ID_SINK_KM04 => self.set_sink(SinkSelection::Km04),
@@ -1398,11 +1865,16 @@ impl ConsoleState {
             ID_GROUP_ADD => self.change_group_membership(true),
             ID_GROUP_REMOVE => self.change_group_membership(false),
             ID_DEVICE_TARGET => {
-                if let Some(session) = self.focused {
-                    if let Some(tile) = self.tiles.get(&session) {
+                if let Some(slot) = self.focused_tile_key() {
+                    if let Some(agent) = self
+                        .tiles
+                        .get(&slot)
+                        .and_then(|tile| tile.info.as_ref())
+                        .map(|info| info.agent)
+                    {
                         let _ = self.backend.send(ConsoleCommand::SetMode {
                             mode: InputMode::Targeted,
-                            selector: TargetSelector::Devices(BTreeSet::from([tile.info.agent])),
+                            selector: TargetSelector::Devices(BTreeSet::from([agent])),
                         });
                     }
                 }
@@ -1690,18 +2162,6 @@ impl ConsoleState {
             }
             return;
         }
-        if password.is_empty() {
-            unsafe {
-                let _ = MessageBoxW(
-                    dialog,
-                    &HSTRING::from("请输入连接密码。"),
-                    &HSTRING::from("连接新从机"),
-                    MB_OK | MB_ICONWARNING,
-                );
-                let _ = SetFocus(password_edit);
-            }
-            return;
-        }
         let label = address.clone();
         self.last_error = Some(format!("正在连接 {address}…"));
         self.update_title();
@@ -1709,6 +2169,7 @@ impl ConsoleState {
             address,
             password,
             label,
+            agent_id: None,
         }));
         if self.connect_dialog == Some(dialog) {
             unsafe {
@@ -1816,8 +2277,8 @@ unsafe extern "system" fn console_wndproc(
         }
         WM_APP_FOCUS_TILE => {
             let id = wparam.0;
-            if let Some(session) = (*pointer).by_control_id.get(&id).copied() {
-                (*pointer).focus_session(session);
+            if let Some(slot) = (*pointer).by_control_id.get(&id).copied() {
+                (*pointer).focus_tile(slot);
             }
             LRESULT(0)
         }
@@ -2038,6 +2499,33 @@ unsafe extern "system" fn tile_wndproc(
     let pointer = GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut ConsoleState;
     if !pointer.is_null() {
         match message {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut paint);
+                let state = &*pointer;
+                if let Some(tile) = state.tiles.values().find(|tile| tile.hwnd == hwnd) {
+                    if tile.session.is_none() {
+                        let mut rect = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rect);
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &rect, brush);
+                        let note = tile.placeholder.as_deref().unwrap_or("等待连接");
+                        let mut text: Vec<u16> = format!("{} · {}", tile.label, note)
+                            .encode_utf16()
+                            .collect();
+                        let previous_font = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+                        let _ = SetBkMode(hdc, TRANSPARENT);
+                        let _ = SetTextColor(hdc, COLORREF(0x00d0_d0d0));
+                        let format =
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+                        let _ = DrawTextW(hdc, &mut text, &mut rect, format);
+                        let _ = SelectObject(hdc, previous_font);
+                    }
+                }
+                let _ = EndPaint(hwnd, &paint);
+                return LRESULT(0);
+            }
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
             | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_MOUSEWHEEL
             | WM_MOUSEHWHEEL | WM_CAPTURECHANGED => {
@@ -2053,6 +2541,111 @@ unsafe extern "system" fn tile_wndproc(
     DefWindowProcW(hwnd, message, wparam, lparam)
 }
 
+fn layout_slot_rects(layout: Layout, width: i32, height: i32) -> Vec<RECT> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let rect = |left: i32, top: i32, right: i32, bottom: i32| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let grid = |cols: i32, rows: i32| -> Vec<RECT> {
+        let mut rects = Vec::with_capacity((cols * rows) as usize);
+        for row in 0..rows {
+            for col in 0..cols {
+                rects.push(rect(
+                    width * col / cols,
+                    height * row / rows,
+                    width * (col + 1) / cols,
+                    height * (row + 1) / rows,
+                ));
+            }
+        }
+        rects
+    };
+    match layout {
+        Layout::One => vec![rect(0, 0, width, height)],
+        Layout::Two => vec![
+            rect(0, 0, width / 2, height),
+            rect(width / 2, 0, width, height),
+        ],
+        Layout::ThreeLeft => vec![
+            rect(0, 0, width / 2, height),
+            rect(width / 2, 0, width, height / 2),
+            rect(width / 2, height / 2, width, height),
+        ],
+        Layout::ThreeRight => vec![
+            rect(0, 0, width / 2, height / 2),
+            rect(0, height / 2, width / 2, height),
+            rect(width / 2, 0, width, height),
+        ],
+        Layout::Four => grid(2, 2),
+        Layout::FourLeft => {
+            let split = width * 2 / 3;
+            vec![
+                rect(0, 0, split, height),
+                rect(split, 0, width, height / 3),
+                rect(split, height / 3, width, height * 2 / 3),
+                rect(split, height * 2 / 3, width, height),
+            ]
+        }
+        Layout::FourRight => {
+            let split = width / 3;
+            vec![
+                rect(0, 0, split, height / 3),
+                rect(0, height / 3, split, height * 2 / 3),
+                rect(0, height * 2 / 3, split, height),
+                rect(split, 0, width, height),
+            ]
+        }
+        Layout::SixWide => grid(3, 2),
+        Layout::SixTall => grid(2, 3),
+        Layout::Eight => grid(4, 2),
+        Layout::Nine => grid(3, 3),
+    }
+}
+
+unsafe extern "system" fn disconnect_notice_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        // Explicitly report click-through and non-activation even if a future
+        // style regression would otherwise let this popup consume input.
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut paint);
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            let brush = CreateSolidBrush(COLORREF(0x002a_2321));
+            let _ = FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, COLORREF(0x00ff_ffff));
+            let mut text: Vec<u16> = window_text(hwnd).encode_utf16().collect();
+            let mut text_rect = rect;
+            text_rect.left += 12;
+            text_rect.right -= 12;
+            let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+            let _ = DrawTextW(hdc, &mut text, &mut text_rect, format);
+            let _ = EndPaint(hwnd, &paint);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let _ = KillTimer(hwnd, 1);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
 fn client_size(hwnd: HWND) -> (u32, u32) {
     let mut rect = RECT::default();
     unsafe {
@@ -2062,6 +2655,20 @@ fn client_size(hwnd: HWND) -> (u32, u32) {
         (rect.right - rect.left).max(1) as u32,
         (rect.bottom - rect.top).max(1) as u32,
     )
+}
+
+/// Remove the centered waiting/error text before the D3D swapchain takes over.
+fn clear_tile_placeholder(hwnd: HWND) {
+    unsafe {
+        let hdc = GetDC(hwnd);
+        if !hdc.0.is_null() {
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+            let _ = FillRect(hdc, &rect, brush);
+            let _ = ReleaseDC(hwnd, hdc);
+        }
+    }
 }
 
 fn move_child(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
@@ -2096,8 +2703,11 @@ fn resize_decoder(tile: &mut Tile) {
 /// Screen-space rectangle actually occupied by the letterboxed video picture.
 /// Mouse coordinates must map to this rectangle, not to the full child window.
 fn tile_input_rect(tile: &Tile) -> CaptureRect {
+    let Some(info) = tile.info.as_ref() else {
+        return CaptureRect::new(0, 0, 1, 1);
+    };
     let client = client_size(tile.hwnd);
-    let video = (tile.info.width.max(1), tile.info.height.max(1));
+    let video = (info.width.max(1), info.height.max(1));
     let fitted = hive_media::renderer::fit(client, video);
     let mut origin = POINT::default();
     unsafe {

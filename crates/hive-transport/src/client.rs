@@ -169,6 +169,46 @@ pub fn normalize_agent_address(input: &str) -> String {
     }
 }
 impl AgentClient {
+    /// Checks reachability and credentials without claiming or reserving a
+    /// control lease. A full `connect` immediately followed by `drop` leaves
+    /// the Agent's reconnect grace reservation bound to that random HostId,
+    /// which makes the real console connection fail as `Occupied`.
+    pub async fn verify(address: impl ToSocketAddrs, password: &str) -> Result<(), ClientError> {
+        let mut stream = TcpStream::connect(address).await?;
+        let hello_id = 1;
+        send_control(
+            &mut stream,
+            hello_id,
+            ControlMessage::Hello {
+                protocol: PROTOCOL_VERSION,
+                host_id: HostId::new().0,
+                host_name: "HiveControl Host".into(),
+                password: password.into(),
+                force: false,
+            },
+        )
+        .await?;
+        let ack = receive_control(&mut stream).await?;
+        if ack.request_id != hello_id {
+            return Err(ClientError::InvalidResponse(
+                "hello acknowledgement has the wrong request id".into(),
+            ));
+        }
+        match ack.message {
+            ControlMessage::HelloAck {
+                protocol,
+                accepted: true,
+                ..
+            } if protocol == PROTOCOL_VERSION => Ok(()),
+            ControlMessage::HelloAck { reject, .. } => Err(ClientError::Rejected(
+                reject.unwrap_or(ControlReject::ProtocolMismatch),
+            )),
+            _ => Err(ClientError::InvalidResponse(
+                "expected hello acknowledgement".into(),
+            )),
+        }
+    }
+
     pub async fn connect(address: impl ToSocketAddrs, password: &str) -> Result<Self, ClientError> {
         Self::connect_inner(address, password, false, None).await
     }

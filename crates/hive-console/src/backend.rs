@@ -19,7 +19,49 @@ pub type EventReceiver = mpsc::UnboundedReceiver<ConsoleEvent>;
 pub struct ConnectRequest {
     pub address: String,
     pub password: String,
+    /// Name shown on the controlled machine itself.
     pub label: String,
+    /// Stable Agent id from discovery, used to bind workbench slots even when
+    /// the remote machine is renamed or changes address.
+    pub agent_id: Option<AgentId>,
+}
+
+/// One visual slot of a console launch. Multiple slots may reference the same
+/// entry in `ConsoleLaunch::sessions`; that creates mirrored views from one
+/// real Agent connection.
+#[derive(Debug, Clone)]
+pub struct LaunchSlot {
+    pub label: String,
+    pub note: Option<String>,
+    pub session_index: Option<usize>,
+}
+
+/// Full description of one console/workbench window. `sessions` contains the
+/// unique Agent connections; `slots` contains the visual grid in layout order.
+#[derive(Debug, Clone)]
+pub struct ConsoleLaunch {
+    pub title: String,
+    pub layout: Layout,
+    pub sessions: Vec<ConnectRequest>,
+    pub slots: Vec<LaunchSlot>,
+    pub keep_disconnected_slots: bool,
+}
+
+impl ConsoleLaunch {
+    pub fn single(request: ConnectRequest) -> Self {
+        let label = request.label.clone();
+        Self {
+            title: "HiveControl 控制台".into(),
+            layout: Layout::One,
+            sessions: vec![request],
+            slots: vec![LaunchSlot {
+                label,
+                note: None,
+                session_index: Some(0),
+            }],
+            keep_disconnected_slots: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -80,6 +122,11 @@ pub enum ConsoleEvent {
     SessionConnected(SessionInfo),
     SessionUpdated(SessionInfo),
     SessionDisconnected(SessionId),
+    /// Unexpected loss of an active Agent (process exit, network failure, etc.).
+    SessionLost {
+        session: SessionId,
+        reason: String,
+    },
     Policy {
         layout: Layout,
         mode: InputMode,
@@ -104,6 +151,10 @@ pub enum ConsoleEvent {
     },
     Groups(Vec<GroupInfo>),
     Occupied(ConnectRequest),
+    ConnectFailed {
+        request: ConnectRequest,
+        reason: String,
+    },
     Error(String),
 }
 
@@ -291,7 +342,10 @@ async fn run_backend(
                                     send_event(
                                         &events,
                                         &notify,
-                                        ConsoleEvent::Error(format!("连接已断开：{error}")),
+                                        ConsoleEvent::SessionLost {
+                                            session,
+                                            reason: error.to_string(),
+                                        },
                                     );
                                 }
                                 Err(_) => {}
@@ -595,9 +649,35 @@ async fn connect_command(
         Err(PoolError::Client(ClientError::Rejected(ControlReject::Occupied))) if !force => {
             send_event(events, notify, ConsoleEvent::Occupied(request));
         }
-        Err(error) => send_event(events, notify, ConsoleEvent::Error(error.to_string())),
+        Err(error) => send_event(
+            events,
+            notify,
+            ConsoleEvent::ConnectFailed {
+                request,
+                reason: connect_failure_reason(&error),
+            },
+        ),
     }
 }
+fn connect_failure_reason(error: &PoolError) -> String {
+    match error {
+        PoolError::Client(ClientError::Rejected(ControlReject::Occupied)) => {
+            "目标正被其他主机控制".into()
+        }
+        PoolError::Client(ClientError::Rejected(ControlReject::RoleLockedAsHost)) => {
+            "目标正在作为主控端使用，暂不能作为被控端".into()
+        }
+        PoolError::Client(ClientError::Rejected(ControlReject::BadPassword)) => "密码错误".into(),
+        PoolError::Client(ClientError::Rejected(ControlReject::ProtocolMismatch)) => {
+            "协议版本不兼容".into()
+        }
+        PoolError::Client(ClientError::Server { code, .. }) if code == "role_locked_as_host" => {
+            "目标正在作为主控端使用，暂不能作为被控端".into()
+        }
+        _ => error.to_string(),
+    }
+}
+
 async fn begin_alignment(pool: &mut HostPool) -> Result<PendingAlignment, String> {
     let sessions = pool.session_ids();
     if sessions.is_empty() {

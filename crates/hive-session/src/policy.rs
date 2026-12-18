@@ -10,7 +10,23 @@ use crate::gate::{InputMode, InputPlan};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {
     One,
+    /// 1:1, two columns.
+    Two,
+    /// 1:[1/1], left half plus two stacked panes on the right.
+    ThreeLeft,
+    /// [1/1]:1, two stacked panes on the left plus right half.
+    ThreeRight,
     Four,
+    /// 1:[1/1/1], left 2/3 plus three stacked panes on the right 1/3.
+    FourLeft,
+    /// [1/1/1]:1, three stacked panes on the left 1/3 plus right 2/3.
+    FourRight,
+    /// 2 rows x 3 columns.
+    SixWide,
+    /// 3 rows x 2 columns.
+    SixTall,
+    /// 2 rows x 4 columns.
+    Eight,
     #[default]
     Nine,
 }
@@ -19,24 +35,35 @@ impl Layout {
     pub const fn capacity(self) -> usize {
         match self {
             Self::One => 1,
-            Self::Four => 4,
+            Self::Two => 2,
+            Self::ThreeLeft | Self::ThreeRight => 3,
+            Self::Four | Self::FourLeft | Self::FourRight => 4,
+            Self::SixWide | Self::SixTall => 6,
+            Self::Eight => 8,
             Self::Nine => 9,
         }
     }
 
+    /// Approximate row/column count for legacy callers. Custom split layouts
+    /// are positioned by `hive-console` using their exact slot geometry.
     pub const fn rows_cols(self) -> (u8, u8) {
         match self {
             Self::One => (1, 1),
-            Self::Four => (2, 2),
+            Self::Two => (1, 2),
+            Self::ThreeLeft | Self::ThreeRight => (2, 2),
+            Self::Four | Self::FourLeft | Self::FourRight => (2, 2),
+            Self::SixWide => (2, 3),
+            Self::SixTall => (3, 2),
+            Self::Eight => (2, 4),
             Self::Nine => (3, 3),
         }
     }
 
     pub const fn preview_profile(self) -> VideoProfile {
-        match self {
-            Self::One => VideoProfile::solo(),
-            Self::Four => VideoProfile::grid4(),
-            Self::Nine => VideoProfile::grid9(),
+        match self.capacity() {
+            1 => VideoProfile::solo(),
+            2..=4 => VideoProfile::grid4(),
+            _ => VideoProfile::grid9(),
         }
     }
 }

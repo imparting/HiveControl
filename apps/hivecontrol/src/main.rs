@@ -172,6 +172,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 label: address.clone(),
                 address,
                 password,
+                agent_id: None,
             }))?;
         }
         CliCommand::ConnectProbe {
@@ -190,7 +191,11 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             println!("HiveControl loopback self-test passed");
         }
         CliCommand::Agent { listen, password } => {
-            runtime()?.block_on(run_agent(listen, password))?;
+            runtime()?.block_on(run_agent(
+                listen,
+                password,
+                hive_service::config::default_machine_name(),
+            ))?;
         }
         CliCommand::Service => hive_service::windows_service::run_service()?,
         CliCommand::ApplyAgentConfig { request } => {
@@ -207,10 +212,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             let path = std::path::PathBuf::from(config);
             let config = read_config_from(&path)
                 .with_context(|| format!("read Agent worker config {}", path.display()))?;
-            if !config.enabled || config.password.len() < 4 {
-                anyhow::bail!("Agent worker configuration is disabled or has an invalid password");
+            if !config.enabled {
+                anyhow::bail!("Agent worker configuration is disabled");
             }
-            runtime()?.block_on(run_agent(config.listen, config.password))?;
+            runtime()?.block_on(run_agent(config.listen, config.password, config.name))?;
         }
         CliCommand::Help => print_help(),
     }
@@ -326,7 +331,7 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .context("build Tokio runtime")
 }
 
-async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
+async fn run_agent(listen: String, password: String, name: String) -> anyhow::Result<()> {
     let displays = hive_media::displays::all();
     let display = hive_media::displays::choose(&displays, 0)
         .context("no Desktop Duplication display is available")?;
@@ -335,7 +340,7 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
         "info",
         "agent_start",
         &format!(
-            "listen={listen} display={} primary={}",
+            "listen={listen} name={name:?} display={} primary={}",
             display.name, display.main
         ),
     );
@@ -413,9 +418,10 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
     });
     let mut announcement = DiscoveryReply {
         version: DISCOVERY_VERSION,
+        agent_id: stable_agent_id(),
         tcp_port: tcp.port(),
         media_port,
-        name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "HiveControl Agent".into()),
+        name,
         displays: vec![AdvertisedDisplay {
             id: display_mode.display_id,
             width: display_mode.width,

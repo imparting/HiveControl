@@ -4,6 +4,7 @@ use hive_protocol::discovery::{
 };
 use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_protocol::NO_UDP_MAGIC;
+use uuid::Uuid;
 
 #[test]
 fn discovery_request_uses_the_common_uulan_udp_header_with_token_zero() {
@@ -18,6 +19,7 @@ fn discovery_request_uses_the_common_uulan_udp_header_with_token_zero() {
 fn discovery_reply_round_trips_media_port_and_primary_display() {
     let reply = DiscoveryReply {
         version: DISCOVERY_VERSION,
+        agent_id: Uuid::from_u128(0x1111),
         tcp_port: 47810,
         media_port: 47811,
         name: "LAB-PC-01".into(),
@@ -52,6 +54,7 @@ fn discovery_packets_reject_wrong_magic_type_and_trailing_bytes() {
 
     let reply = DiscoveryReply {
         version: DISCOVERY_VERSION,
+        agent_id: Uuid::from_u128(0x1111),
         tcp_port: 47810,
         media_port: 47811,
         name: "PC".into(),

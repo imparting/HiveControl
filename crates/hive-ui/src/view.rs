@@ -1,34 +1,42 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::channel::mpsc as futures_mpsc;
+use futures::future::join_all;
 use futures::StreamExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use hive_console::backend::ConnectRequest;
+use hive_console::backend::{ConnectRequest, ConsoleLaunch, LaunchSlot};
+use hive_protocol::control::ControlReject;
 use hive_protocol::discovery::{AdvertisedDisplay, DEFAULT_DISCOVERY_PORT};
 use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_service::config::{
-    read_config, write_config, write_config_to, AgentConfigFile, DEFAULT_LISTEN,
+    default_machine_name, read_config, write_config, write_config_to, AgentConfigFile,
+    DEFAULT_LISTEN,
 };
-use hive_transport::client::normalize_agent_address;
+use hive_transport::client::{normalize_agent_address, AgentClient, ClientError};
 use hive_transport::discovery::{default_ipv4_targets, discover_once};
+use uuid::Uuid;
 
 use crate::connections::SavedConnections;
 use crate::model::{Page, UiModel};
 use crate::theme;
+use crate::workspaces::{LayoutTemplate, WorkspaceSlot, Workspaces};
 
-const WINDOW_SIZE: (f32, f32) = (1220., 780.);
+const WINDOW_SIZE: (f32, f32) = (1320., 840.);
 const SIDEBAR_W: f32 = 172.;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CANVAS_W: f32 = 640.;
+const CANVAS_H: f32 = 400.;
+const SLOT_GAP: f32 = 4.;
 
 fn app_icon() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
@@ -49,6 +57,37 @@ fn startup_event(level: &str, event: &str, message: &str) {
 type TrayHandle = crate::tray::TrayIcon;
 #[cfg(not(windows))]
 type TrayHandle = ();
+
+fn local_lan_ipv4() -> std::net::Ipv4Addr {
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return Ipv4Addr::LOCALHOST;
+    };
+    if socket.connect("8.8.8.8:80").is_err() {
+        return Ipv4Addr::LOCALHOST;
+    }
+    match socket.local_addr() {
+        Ok(SocketAddr::V4(address)) => *address.ip(),
+        _ => Ipv4Addr::LOCALHOST,
+    }
+}
+
+fn listen_port(listen: &str) -> u16 {
+    listen
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(47810)
+}
+
+fn local_agent_address(listen: &str, port: u16) -> String {
+    let ip = listen
+        .rsplit_once(':')
+        .map(|(host, _)| host.trim_matches(['[', ']']))
+        .filter(|host| !host.is_empty() && *host != "0.0.0.0" && *host != "::")
+        .map(str::to_owned)
+        .unwrap_or_else(|| local_lan_ipv4().to_string());
+    format!("{ip}:{port}")
+}
 
 struct LocalAgent {
     child: Option<std::process::Child>,
@@ -114,6 +153,7 @@ fn agent_service_installed() -> bool {
 fn agent_service_installed() -> bool {
     false
 }
+
 enum SaveOutcome {
     Applied,
     ElevationRequested,
@@ -209,7 +249,7 @@ pub fn run(model: UiModel) -> anyhow::Result<()> {
         gpui_kit::init(cx);
         startup_event("info", "ui_run", "GPUI initialized");
         theme::init(cx);
-        theme::apply(dark, cx);
+        theme::apply(dark, None, cx);
         if let Err(error) = open_main_window(model, cx) {
             startup_event("error", "ui_run", &format!("{error:#}"));
             *run_error
@@ -238,7 +278,7 @@ fn open_main_window(model: UiModel, cx: &mut App) -> anyhow::Result<()> {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(titlebar),
-        window_min_size: Some(size(px(920.), px(620.))),
+        window_min_size: Some(size(px(1080.), px(680.))),
         ..base
     };
     gpui_kit::open_window(options, cx, move |window, app| {
@@ -254,30 +294,137 @@ fn open_main_window(model: UiModel, cx: &mut App) -> anyhow::Result<()> {
 
 #[derive(Debug, Clone)]
 struct DiscoveredDevice {
+    agent_id: Uuid,
     address: String,
     name: String,
     displays: Vec<AdvertisedDisplay>,
     sink_status: Option<SinkStatus>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceAuthState {
+    Unverified,
+    Verifying,
+    Available,
+    NeedsReauth(String),
+    Error(String),
+}
+
+impl DeviceAuthState {
+    fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    fn is_verifying(&self) -> bool {
+        matches!(self, Self::Verifying)
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Unverified => "未验证".into(),
+            Self::Verifying => "验证中…".into(),
+            Self::Available => "可用".into(),
+            Self::NeedsReauth(reason) => format!("需重新验证：{reason}"),
+            Self::Error(reason) => format!("连接失败：{reason}"),
+        }
+    }
+
+    fn color(&self, theme: &Theme) -> Hsla {
+        match self {
+            Self::Available => theme.success,
+            Self::Verifying => theme.info,
+            Self::NeedsReauth(_) => theme.warning,
+            Self::Error(_) => theme.danger,
+            Self::Unverified => theme.muted_foreground,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VerifyOutcome {
+    Ok,
+    BadPassword(String),
+    Unreachable(String),
+    Rejected(String),
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedDeviceResult {
+    agent_id: Uuid,
+    name: String,
+    address: String,
+    password: String,
+    outcome: VerifyOutcome,
+    open_console: bool,
+}
+
 enum UiMessage {
     Discovery(Result<Vec<DiscoveredDevice>, String>),
     RefreshDiscovery,
+    VerifyDone(VerifiedDeviceResult),
+    WorkspaceVerifyDone {
+        workspace_id: Uuid,
+        results: Vec<VerifiedDeviceResult>,
+    },
     ConsoleClosed(Result<(), String>),
+}
+
+#[derive(Debug, Clone)]
+enum ConsoleKind {
+    Single(Uuid),
+    Workspace(Uuid),
+}
+
+#[derive(Clone)]
+struct DeviceDrag {
+    agent_id: Uuid,
+    label: String,
+}
+
+#[derive(Clone)]
+struct SlotDrag {
+    workspace_id: Uuid,
+    slot: usize,
+    label: String,
+}
+
+struct DragChip {
+    label: String,
+}
+
+impl Render for DragChip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        h_flex()
+            .px_3()
+            .py_1()
+            .rounded(px(6.))
+            .bg(theme.primary)
+            .text_color(theme.primary_foreground)
+            .text_sm()
+            .child(self.label.clone())
+    }
 }
 
 pub struct MainView {
     model: UiModel,
-    address: Entity<InputState>,
-    password: Entity<InputState>,
+    agent_name: Entity<InputState>,
     agent_password: Entity<InputState>,
+    agent_listen: String,
+    workspace_name: Entity<InputState>,
     messages: futures_mpsc::UnboundedSender<UiMessage>,
     discovered: Vec<DiscoveredDevice>,
     discovering: bool,
+    device_auth: HashMap<Uuid, DeviceAuthState>,
+    device_passwords: HashMap<Uuid, Entity<InputState>>,
     connections: SavedConnections,
-    remember_password: bool,
+    workspaces: Workspaces,
+    selected_template: LayoutTemplate,
     console_running: bool,
+    console_kind: Option<ConsoleKind>,
     launch_notice: Option<String>,
+    alert_notice: Option<String>,
+    selected_device: Option<Uuid>,
     service_managed: bool,
     local_agent: Option<LocalAgent>,
     _tray: Option<TrayHandle>,
@@ -293,92 +440,107 @@ impl MainView {
     ) -> Self {
         let service_managed = agent_service_installed();
         let connections = SavedConnections::load();
-        let initial_address = connections
-            .hosts
-            .first()
-            .map(|host| host.address.clone())
-            .unwrap_or_default();
-        let initial_password = connections
-            .hosts
-            .first()
-            .map(|host| host.password.clone())
-            .unwrap_or_default();
-        let address = cx.new(|cx| {
-            let state = InputState::new(window, cx)
-                .placeholder("被控端 IP[:端口]，例如 192.168.1.20:47810");
-            if initial_address.is_empty() {
-                state
-            } else {
-                state.default_value(initial_address)
-            }
-        });
-        let password = cx.new(|cx| {
-            let state = InputState::new(window, cx)
-                .placeholder("连接密码")
-                .masked(true);
-            if initial_password.is_empty() {
-                state
-            } else {
-                state.default_value(initial_password)
-            }
-        });
+        let workspaces = Workspaces::load();
         let agent_config = read_config();
+        let agent_listen = if agent_config.listen.trim().is_empty() {
+            DEFAULT_LISTEN.to_owned()
+        } else {
+            agent_config.listen.clone()
+        };
+        let agent_port = listen_port(&agent_listen);
+        let agent_name_text = if agent_config.name.trim().is_empty() {
+            default_machine_name()
+        } else {
+            agent_config.name.clone()
+        };
         model.agent_enabled = agent_config.enabled;
+        model.agent_port = agent_port;
+        model.agent_sink = if model.agent_enabled {
+            "等待本机 Agent 上线并上报 Sink 状态".into()
+        } else {
+            "允许被控已关闭".into()
+        };
         startup_event(
             "info",
             "agent",
             &format!(
-                "initial enabled={} service_managed={}",
-                model.agent_enabled, service_managed
+                "initial enabled={} service_managed={} name={:?} port={}",
+                model.agent_enabled, service_managed, agent_name_text, agent_port
             ),
         );
-        model.agent_sink = if model.agent_enabled {
-            "等待本机 Agent 服务上报 Sink 状态".into()
-        } else {
-            "允许被控已关闭".into()
-        };
-        let initial_agent_password = agent_config.password;
+
+        let agent_name = cx.new(|cx| {
+            let state = InputState::new(window, cx).placeholder("本机名称（默认电脑名）");
+            state.default_value(agent_name_text)
+        });
         let agent_password = cx.new(|cx| {
             let state = InputState::new(window, cx)
-                .placeholder("至少 4 个字符")
+                .placeholder("连接密码（可留空，表示无密码）")
                 .masked(true);
-            if initial_agent_password.is_empty() {
+            if agent_config.password.is_empty() {
                 state
             } else {
-                state.default_value(initial_agent_password)
+                state.default_value(agent_config.password)
             }
         });
+        let initial_workspace_name = workspaces
+            .active_workspace()
+            .map(|workspace| workspace.name.clone())
+            .unwrap_or_default();
+        let workspace_name = cx.new(|cx| {
+            let state = InputState::new(window, cx).placeholder("工作台名称");
+            if initial_workspace_name.is_empty() {
+                state
+            } else {
+                state.default_value(initial_workspace_name)
+            }
+        });
+        let selected_template = workspaces
+            .active_workspace()
+            .map(|workspace| workspace.template)
+            .unwrap_or(LayoutTemplate::Two);
+
         let (messages, mut receiver) = futures_mpsc::unbounded();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(message) = receiver.next().await {
-                let _ = this.update(cx, |this, cx| this.on_message(message, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.on_message(message, window, cx);
+                });
             }
         })
         .detach();
 
         let mut view = Self {
             model,
-            address,
-            password,
+            agent_name,
             agent_password,
+            agent_listen,
+            workspace_name,
             messages,
             discovered: Vec::new(),
             discovering: false,
+            device_auth: HashMap::new(),
+            device_passwords: HashMap::new(),
             connections,
-            remember_password: true,
+            workspaces,
+            selected_template,
             console_running: false,
+            console_kind: None,
             launch_notice: None,
+            alert_notice: None,
+            selected_device: None,
             service_managed,
             local_agent: None,
             _tray: tray,
             _subscriptions: Vec::new(),
         };
+
         if view.model.agent_enabled && !view.service_managed {
             match LocalAgent::start() {
                 Ok(agent) => {
                     view.local_agent = Some(agent);
                     startup_event("info", "agent", "portable local Agent worker started");
-                    view.model.agent_sink = "便携模式已启动，等待本机 Agent 上报 Sink 状态".into();
+                    view.model.agent_sink = "便携模式已启动，等待本机 Agent 上线".into();
                 }
                 Err(error) => {
                     startup_event(
@@ -388,10 +550,11 @@ impl MainView {
                     );
                     view.model.agent_enabled = false;
                     view.model.agent_sink = "允许被控已关闭".into();
-                    view.model.status_message = format!("启动本机被控失败：{error:#}");
+                    view.alert_notice = Some(format!("启动本机被控失败：{error:#}"));
                 }
             }
         }
+
         start_discovery(view.messages.clone());
         view.discovering = true;
         let auto_discovery = view.messages.clone();
@@ -407,28 +570,17 @@ impl MainView {
                 }
             })
             .ok();
-        view._subscriptions.push(cx.subscribe_in(
-            &view.address,
-            window,
-            |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.launch_console(cx);
-                }
-            },
-        ));
-        view._subscriptions.push(cx.subscribe_in(
-            &view.password,
-            window,
-            |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.launch_console(cx);
-                }
-            },
-        ));
         view
     }
 
-    fn on_message(&mut self, message: UiMessage, cx: &mut Context<Self>) {
+    fn is_local_device(&self, device: &DiscoveredDevice, cx: &Context<Self>) -> bool {
+        let local_address = local_agent_address(&self.agent_listen, self.model.agent_port);
+        let local_name = self.agent_name.read(cx).value().trim().to_owned();
+        normalize_agent_address(&device.address) == local_address
+            || (!local_name.is_empty() && device.name.eq_ignore_ascii_case(&local_name))
+    }
+
+    fn on_message(&mut self, message: UiMessage, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.agent_enabled
             && !self.service_managed
             && self
@@ -439,36 +591,26 @@ impl MainView {
             self.local_agent = None;
             self.model.agent_enabled = false;
             self.model.agent_sink = "本机 Agent 已退出".into();
-            self.model.status_message = "本机被控进程已退出，请查看 Agent 日志后重新开启".into();
+            self.alert_notice = Some("本机被控进程已退出；如需继续被控，请重新开启。".into());
+            self.model.status_message = "本机被控进程已退出".into();
         }
         match message {
-            UiMessage::Discovery(Ok(devices)) => {
+            UiMessage::Discovery(Ok(mut devices)) => {
                 self.discovering = false;
+                devices.retain(|device| !self.is_local_device(device, cx));
+                devices.sort_by_key(|device| device.name.to_lowercase());
                 startup_event(
                     "info",
                     "discovery",
-                    &format!("LAN discovery found {} device(s)", devices.len()),
+                    &format!("LAN discovery found {} remote device(s)", devices.len()),
                 );
                 self.launch_notice = Some(if devices.is_empty() {
-                    "未发现局域网设备，可输入地址后直接连接".into()
+                    "未发现远程被控端；请确认对方已开启被控并放行防火墙".into()
                 } else {
-                    format!("发现 {} 台在线设备", devices.len())
+                    format!("发现 {} 台在线被控端", devices.len())
                 });
-                let local_name = std::env::var("COMPUTERNAME").ok();
-                let local_sink = local_name.as_ref().and_then(|name| {
-                    devices
-                        .iter()
-                        .find(|device| device.name.eq_ignore_ascii_case(name))
-                        .and_then(|device| device.sink_status.clone())
-                });
-                self.discovered = devices;
-                if let Some(status) = local_sink {
-                    self.model.agent_sink = format_sink_status(&status);
-                } else if self.model.agent_enabled {
-                    self.model.agent_sink = "等待本机 Agent 服务上报 Sink 状态".into();
-                } else {
-                    self.model.agent_sink = "允许被控已关闭".into();
-                }
+                self.sync_discovered_devices(devices, window, cx);
+                self.update_local_sink(cx);
             }
             UiMessage::Discovery(Err(error)) => {
                 self.discovering = false;
@@ -477,7 +619,7 @@ impl MainView {
                     "discovery",
                     &format!("LAN discovery failed: {error}"),
                 );
-                self.launch_notice = Some(format!("发现失败：{error}"));
+                self.launch_notice = Some(format!("局域网发现失败：{error}"));
             }
             UiMessage::RefreshDiscovery => {
                 if !self.discovering {
@@ -485,15 +627,143 @@ impl MainView {
                     start_discovery(self.messages.clone());
                 }
             }
+            UiMessage::VerifyDone(result) => {
+                let open_console = result.open_console;
+                let state = self.apply_verification(&result);
+                match state {
+                    DeviceAuthState::Available => {
+                        self.alert_notice = None;
+                        if open_console {
+                            self.open_single_console(
+                                result.agent_id,
+                                result.name.clone(),
+                                result.address.clone(),
+                                result.password.clone(),
+                                cx,
+                            );
+                        } else {
+                            self.launch_notice =
+                                Some(format!("{} 认证成功，已加入工作台可用设备", result.name));
+                        }
+                    }
+                    DeviceAuthState::NeedsReauth(reason) => {
+                        self.alert_notice = Some(format!(
+                            "{} 认证失败：{}。请重新输入密码。",
+                            result.name, reason
+                        ));
+                        self.launch_notice = None;
+                    }
+                    DeviceAuthState::Error(reason) => {
+                        self.alert_notice = Some(format!("{} 连接失败：{}", result.name, reason));
+                        self.launch_notice = None;
+                    }
+                    _ => {}
+                }
+                self.model.status_message = self
+                    .alert_notice
+                    .clone()
+                    .or_else(|| self.launch_notice.clone())
+                    .unwrap_or_default();
+            }
+            UiMessage::WorkspaceVerifyDone {
+                workspace_id,
+                results,
+            } => {
+                self.on_workspace_verify_done(workspace_id, results, cx);
+            }
             UiMessage::ConsoleClosed(result) => {
                 self.console_running = false;
-                self.launch_notice = Some(match result {
-                    Ok(()) => "控制台已关闭".into(),
-                    Err(error) => format!("控制台异常退出：{error}"),
-                });
+                self.console_kind = None;
+                match result {
+                    Ok(()) => {
+                        self.launch_notice = Some("控制窗口已关闭".into());
+                    }
+                    Err(error) => {
+                        self.alert_notice = Some(format!("控制窗口异常退出：{error}"));
+                        self.launch_notice = None;
+                    }
+                }
             }
         }
         cx.notify();
+    }
+
+    fn sync_discovered_devices(
+        &mut self,
+        devices: Vec<DiscoveredDevice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut deduped: HashMap<Uuid, DiscoveredDevice> = HashMap::new();
+        for device in devices {
+            deduped
+                .entry(device.agent_id)
+                .and_modify(|existing| {
+                    if existing.address.starts_with("127.") && !device.address.starts_with("127.") {
+                        *existing = device.clone();
+                    }
+                })
+                .or_insert(device);
+        }
+        let mut devices: Vec<DiscoveredDevice> = deduped.into_values().collect();
+        devices.sort_by_key(|device| device.name.to_lowercase());
+        let mut workspaces_changed = false;
+        for device in &devices {
+            if !self.device_passwords.contains_key(&device.agent_id) {
+                let saved = self
+                    .connections
+                    .for_device(device.agent_id, &device.address)
+                    .map(|host| host.password.clone());
+                let password = cx.new(|cx| {
+                    let state = InputState::new(window, cx)
+                        .placeholder("连接密码（可留空）")
+                        .masked(true);
+                    if let Some(saved) = saved {
+                        state.default_value(saved)
+                    } else {
+                        state
+                    }
+                });
+                self.device_passwords.insert(device.agent_id, password);
+            }
+            self.device_auth.entry(device.agent_id).or_insert_with(|| {
+                if self
+                    .connections
+                    .is_verified(device.agent_id, &device.address)
+                {
+                    DeviceAuthState::Available
+                } else {
+                    DeviceAuthState::Unverified
+                }
+            });
+            workspaces_changed |= self.workspaces.sync_device(
+                device.agent_id,
+                &normalize_agent_address(&device.address),
+                &device.name,
+            );
+        }
+        if workspaces_changed {
+            self.workspaces.save();
+        }
+        self.discovered = devices;
+    }
+
+    fn update_local_sink(&mut self, cx: &Context<Self>) {
+        let local_address = local_agent_address(&self.agent_listen, self.model.agent_port);
+        let local_name = self.agent_name.read(cx).value().trim().to_owned();
+        let local = self.discovered.iter().find(|device| {
+            normalize_agent_address(&device.address) == local_address
+                || (!local_name.is_empty() && device.name.eq_ignore_ascii_case(&local_name))
+        });
+        self.model.agent_sink = match (self.model.agent_enabled, local) {
+            (true, Some(device)) => device
+                .sink_status
+                .as_ref()
+                .map(format_sink_status)
+                .unwrap_or_else(|| "已上线，等待上报 Sink 状态".into()),
+            (true, None) => "等待本机 Agent 上线并上报 Sink 状态".into(),
+            (false, _) => "允许被控已关闭".into(),
+        };
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -506,117 +776,568 @@ impl MainView {
         cx.notify();
     }
 
-    fn select_device(
+    fn device_password(&self, agent_id: Uuid, cx: &Context<Self>) -> String {
+        self.device_passwords
+            .get(&agent_id)
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    fn start_verify_device(
         &mut self,
         device: DiscoveredDevice,
-        window: &mut Window,
+        open_console: bool,
         cx: &mut Context<Self>,
     ) {
+        let password = self.device_password(device.agent_id, cx);
+        self.device_auth
+            .insert(device.agent_id, DeviceAuthState::Verifying);
+        self.launch_notice = Some(format!("正在验证 {}…", device.name));
+        self.alert_notice = None;
+        let messages = self.messages.clone();
+        let agent_id = device.agent_id;
+        let name = device.name.clone();
         let address = normalize_agent_address(&device.address);
-        self.address
-            .update(cx, |input, cx| input.set_value(address.clone(), window, cx));
-        let saved = self
-            .connections
-            .password_for(&address)
-            .or_else(|| self.connections.last_password())
-            .map(str::to_owned);
-        if let Some(password) = saved {
-            self.password
-                .update(cx, |input, cx| input.set_value(password, window, cx));
-            self.launch_notice = Some(format!(
-                "已选择 {} 并载入保存的密码，点击“打开控制台”即可",
-                device.name
-            ));
-        } else {
-            self.launch_notice = Some(format!(
-                "已选择 {}，请输入一次连接密码，之后可直接点击连接",
-                device.name
-            ));
-        }
+        std::thread::Builder::new()
+            .name("hive-device-verify".into())
+            .spawn(move || {
+                let outcome = verify_blocking(&address, &password);
+                let _ = messages.unbounded_send(UiMessage::VerifyDone(VerifiedDeviceResult {
+                    agent_id,
+                    name,
+                    address,
+                    password,
+                    outcome,
+                    open_console,
+                }));
+            })
+            .ok();
         cx.notify();
     }
 
-    fn launch_console(&mut self, cx: &mut Context<Self>) {
-        if self.console_running {
-            self.launch_notice = Some("控制台已经打开，请切换到控制台窗口".into());
-            cx.notify();
-            return;
-        }
-        let address = normalize_agent_address(&self.address.read(cx).value());
-        let password = self.password.read(cx).value().to_string();
-        if address.is_empty() {
-            self.launch_notice = Some("请输入被控端地址".into());
-            cx.notify();
-            return;
-        }
-        if password.is_empty() {
-            self.launch_notice = Some("请输入连接密码".into());
-            cx.notify();
-            return;
-        }
-        let label = self
-            .discovered
-            .iter()
-            .find(|device| normalize_agent_address(&device.address) == address)
-            .map(|device| device.name.clone())
-            .unwrap_or_else(|| address.clone());
-        self.begin_console(address, password, label, cx);
-    }
-
-    fn launch_console_for(
-        &mut self,
-        address: String,
-        password: String,
-        label: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.console_running {
-            self.launch_notice = Some("控制台已经打开，请切换到控制台窗口".into());
-            cx.notify();
-            return;
-        }
-        let address = normalize_agent_address(&address);
-        self.address
-            .update(cx, |input, cx| input.set_value(address.clone(), window, cx));
-        self.password.update(cx, |input, cx| {
-            input.set_value(password.clone(), window, cx)
-        });
-        self.begin_console(address, password, label, cx);
-    }
-
-    fn begin_console(
-        &mut self,
-        address: String,
-        password: String,
-        label: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.remember_password {
-            self.connections.remember(&address, &label, &password);
-            self.connections.save();
-        }
-        self.console_running = true;
-        self.launch_notice = Some(format!("正在连接 {label}（{address}）…"));
-        let messages = self.messages.clone();
-        let label = if label.trim().is_empty() {
-            address.clone()
-        } else {
-            label
+    fn apply_verification(&mut self, result: &VerifiedDeviceResult) -> DeviceAuthState {
+        let state = match &result.outcome {
+            VerifyOutcome::Ok => {
+                self.connections.remember_verified(
+                    Some(result.agent_id),
+                    &result.address,
+                    &result.name,
+                    &result.password,
+                );
+                self.connections.save();
+                if self
+                    .workspaces
+                    .sync_device(result.agent_id, &result.address, &result.name)
+                {
+                    self.workspaces.save();
+                }
+                DeviceAuthState::Available
+            }
+            VerifyOutcome::BadPassword(reason) => DeviceAuthState::NeedsReauth(reason.clone()),
+            VerifyOutcome::Unreachable(reason) => {
+                DeviceAuthState::Error(format!("离线或不可达：{reason}"))
+            }
+            VerifyOutcome::Rejected(reason) => DeviceAuthState::Error(reason.clone()),
         };
+        self.device_auth.insert(result.agent_id, state.clone());
+        state
+    }
+
+    fn open_single_console(
+        &mut self,
+        agent_id: Uuid,
+        name: String,
+        address: String,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.console_running {
+            self.alert_notice = Some("同一时间只允许一个控制/工作台窗口，请先关闭当前窗口".into());
+            self.launch_notice = None;
+            cx.notify();
+            return;
+        }
+        let launch = ConsoleLaunch::single(ConnectRequest {
+            address: normalize_agent_address(&address),
+            password,
+            label: name,
+            agent_id: Some(hive_protocol::AgentId(agent_id)),
+        });
+        self.spawn_console(launch, ConsoleKind::Single(agent_id), cx);
+    }
+
+    fn spawn_console(&mut self, launch: ConsoleLaunch, kind: ConsoleKind, cx: &mut Context<Self>) {
+        self.console_running = true;
+        self.console_kind = Some(kind);
+        self.launch_notice = Some(format!("正在打开 {}…", launch.title));
+        let messages = self.messages.clone();
         std::thread::Builder::new()
             .name("hive-console-ui".into())
             .spawn(move || {
-                let result = hive_console::window::run(Some(ConnectRequest {
-                    label: label.clone(),
-                    address,
-                    password,
-                }))
-                .map_err(|error| format!("{error:#}"));
+                let result = hive_console::window::run_launch(Some(launch))
+                    .map_err(|error| format!("{error:#}"));
                 let _ = messages.unbounded_send(UiMessage::ConsoleClosed(result));
             })
             .ok();
         cx.notify();
+    }
+
+    fn apply_agent_settings(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let name = self.agent_name.read(cx).value().trim().to_owned();
+        let name = if name.is_empty() {
+            default_machine_name()
+        } else {
+            name
+        };
+        let password = self.agent_password.read(cx).value().to_string();
+        let config = AgentConfigFile {
+            enabled,
+            listen: self.agent_listen.clone(),
+            password,
+            name: name.clone(),
+        };
+        let previous_enabled = self.model.agent_enabled;
+        match save_agent_config(&config) {
+            Ok(SaveOutcome::Applied) if enabled => {
+                self.model.agent_enabled = true;
+                self.model.agent_port = listen_port(&config.listen);
+                if self.service_managed {
+                    self.stop_local_agent();
+                    self.model.agent_sink = "等待本机 Agent 服务上线".into();
+                    self.launch_notice =
+                        Some("已保存本机被控配置，后台服务将启动采集工作进程".into());
+                } else {
+                    self.stop_local_agent();
+                    match LocalAgent::start() {
+                        Ok(agent) => {
+                            self.local_agent = Some(agent);
+                            startup_event("info", "agent", "portable local Agent worker started");
+                            self.model.agent_sink = "便携模式已启动，等待本机 Agent 上线".into();
+                            self.launch_notice =
+                                Some(format!("已开启本机被控：{}（{}）", name, config.listen));
+                        }
+                        Err(error) => {
+                            startup_event(
+                                "error",
+                                "agent",
+                                &format!("portable local Agent start failed: {error:#}"),
+                            );
+                            self.model.agent_enabled = false;
+                            self.model.agent_sink = "允许被控已关闭".into();
+                            self.alert_notice = Some(format!("启动本机被控失败：{error:#}"));
+                        }
+                    }
+                }
+                if !self
+                    .alert_notice
+                    .as_deref()
+                    .is_some_and(|alert| alert.starts_with("启动本机被控失败"))
+                {
+                    self.alert_notice = None;
+                }
+            }
+            Ok(SaveOutcome::Applied) => {
+                self.stop_local_agent();
+                self.model.agent_enabled = false;
+                self.model.agent_sink = "允许被控已关闭".into();
+                self.launch_notice = Some("已关闭允许被控".into());
+                self.alert_notice = None;
+            }
+            Ok(SaveOutcome::ElevationRequested) => {
+                self.model.agent_enabled = enabled;
+                self.model.agent_sink = if enabled {
+                    "等待管理员写入被控配置".into()
+                } else {
+                    "允许被控已关闭".into()
+                };
+                self.launch_notice = Some("已请求管理员权限，请在 UAC 提示中确认".into());
+            }
+            Err(error) => {
+                self.model.agent_enabled = previous_enabled;
+                self.alert_notice = Some(format!("保存本机被控配置失败：{error:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_local_agent(&mut self) {
+        if let Some(mut agent) = self.local_agent.take() {
+            agent.stop();
+            startup_event("info", "agent", "portable local Agent worker stopped");
+        }
+    }
+
+    fn select_workspace(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspaces.active = Some(id);
+        self.workspaces.save();
+        if let Some(workspace) = self.workspaces.get(id) {
+            let name = workspace.name.clone();
+            self.selected_template = workspace.template;
+            self.workspace_name
+                .update(cx, |input, cx| input.set_value(name, window, cx));
+        }
+        self.alert_notice = None;
+        cx.notify();
+    }
+
+    fn create_workspace(
+        &mut self,
+        template: LayoutTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.workspaces.create(template);
+        self.workspaces.save();
+        if let Some(workspace) = self.workspaces.get(id) {
+            let name = workspace.name.clone();
+            self.workspace_name
+                .update(cx, |input, cx| input.set_value(name, window, cx));
+        }
+        self.launch_notice = Some(format!("已新建 {} 工作台", template.short_label()));
+        cx.notify();
+    }
+
+    fn rename_workspace(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.workspaces.active else {
+            return;
+        };
+        let name = self.workspace_name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.alert_notice = Some("工作台名称不能为空".into());
+            cx.notify();
+            return;
+        }
+        if let Some(workspace) = self.workspaces.get_mut(id) {
+            workspace.name = name;
+            self.workspaces.save();
+            self.alert_notice = None;
+            self.launch_notice = Some("已保存工作台名称".into());
+        }
+        cx.notify();
+    }
+
+    fn delete_active_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.workspaces.active else {
+            return;
+        };
+        self.workspaces.delete(id);
+        self.workspaces.save();
+        let name = self
+            .workspaces
+            .active_workspace()
+            .map(|workspace| workspace.name.clone())
+            .unwrap_or_default();
+        if let Some(workspace) = self.workspaces.active_workspace() {
+            self.selected_template = workspace.template;
+        }
+        self.workspace_name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.launch_notice = Some("已删除工作台".into());
+        cx.notify();
+    }
+
+    fn apply_selected_template(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.workspaces.active else {
+            return;
+        };
+        self.workspaces.set_template(id, self.selected_template);
+        self.workspaces.save();
+        self.launch_notice = Some(format!(
+            "已将当前工作台切换为 {}",
+            self.selected_template.label()
+        ));
+        cx.notify();
+    }
+
+    fn assign_device_to_slot(&mut self, slot: usize, agent_id: Uuid, cx: &mut Context<Self>) {
+        startup_event(
+            "info",
+            "workbench",
+            &format!("assign device={agent_id} slot={slot}"),
+        );
+        let Some(workspace_id) = self.workspaces.active else {
+            return;
+        };
+        let Some(device) = self
+            .discovered
+            .iter()
+            .find(|device| device.agent_id == agent_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.workspaces.assign(
+            workspace_id,
+            slot,
+            agent_id,
+            normalize_agent_address(&device.address),
+            device.name,
+        );
+        self.workspaces.save();
+        cx.notify();
+    }
+
+    fn clear_workspace_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.workspaces.active else {
+            return;
+        };
+        self.workspaces.clear_slot(id, slot);
+        self.workspaces.save();
+        cx.notify();
+    }
+
+    fn swap_workspace_slots(
+        &mut self,
+        workspace_id: Uuid,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspaces.active != Some(workspace_id) {
+            return;
+        }
+        self.workspaces.swap_slots(workspace_id, from, to);
+        self.workspaces.save();
+        cx.notify();
+    }
+
+    fn launch_workspace(&mut self, workspace_id: Uuid, cx: &mut Context<Self>) {
+        if self.console_running {
+            self.alert_notice = Some("同一时间只允许一个控制/工作台窗口，请先关闭当前窗口".into());
+            cx.notify();
+            return;
+        }
+        let Some(workspace) = self.workspaces.get(workspace_id).cloned() else {
+            return;
+        };
+        let mut unique: Vec<VerifiedDeviceResult> = Vec::new();
+        let mut seen = HashSet::new();
+        for slot in &workspace.slots {
+            let Some(agent_id) = slot.agent_id else {
+                continue;
+            };
+            if !seen.insert(agent_id) {
+                continue;
+            }
+            let (address, name, password) = if let Some(device) = self
+                .discovered
+                .iter()
+                .find(|device| device.agent_id == agent_id)
+            {
+                let password = self
+                    .device_passwords
+                    .get(&agent_id)
+                    .map(|input| input.read(cx).value().to_string())
+                    .or_else(|| {
+                        self.connections
+                            .for_device(agent_id, &device.address)
+                            .map(|host| host.password.clone())
+                    })
+                    .unwrap_or_default();
+                (
+                    normalize_agent_address(&device.address),
+                    device.name.clone(),
+                    password,
+                )
+            } else {
+                let address = slot.address.clone().unwrap_or_default();
+                let name = slot.name.clone().unwrap_or_else(|| "未知设备".into());
+                let password = self
+                    .connections
+                    .for_device(agent_id, &address)
+                    .map(|host| host.password.clone())
+                    .unwrap_or_default();
+                (address, name, password)
+            };
+            unique.push(VerifiedDeviceResult {
+                agent_id,
+                name,
+                address,
+                password,
+                outcome: VerifyOutcome::Ok,
+                open_console: false,
+            });
+        }
+        if unique.is_empty() {
+            self.alert_notice = Some("工作台还没有可验证的设备，请先把可用设备拖入槽位".into());
+            cx.notify();
+            return;
+        }
+        for item in &unique {
+            self.device_auth
+                .insert(item.agent_id, DeviceAuthState::Verifying);
+        }
+        self.launch_notice = Some("正在验证工作台设备…".into());
+        self.alert_notice = None;
+        let messages = self.messages.clone();
+        std::thread::Builder::new()
+            .name("hive-workbench-verify".into())
+            .spawn(move || {
+                let results = verify_many_blocking(unique);
+                let _ = messages.unbounded_send(UiMessage::WorkspaceVerifyDone {
+                    workspace_id,
+                    results,
+                });
+            })
+            .ok();
+        cx.notify();
+    }
+
+    fn on_workspace_verify_done(
+        &mut self,
+        workspace_id: Uuid,
+        results: Vec<VerifiedDeviceResult>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut failures = Vec::new();
+        for result in &results {
+            let state = self.apply_verification(result);
+            if !matches!(state, DeviceAuthState::Available) {
+                failures.push(format!("{}（{}）", result.name, state.label()));
+            }
+        }
+        let Some(workspace) = self.workspaces.get(workspace_id).cloned() else {
+            return;
+        };
+        let mut sessions = Vec::new();
+        let mut session_index_by_agent: HashMap<Uuid, usize> = HashMap::new();
+        let mut success_by_agent: HashMap<Uuid, String> = HashMap::new();
+        let mut failure_by_agent: HashMap<Uuid, String> = HashMap::new();
+        for result in &results {
+            if matches!(result.outcome, VerifyOutcome::Ok) {
+                let index = sessions.len();
+                sessions.push(ConnectRequest {
+                    address: normalize_agent_address(&result.address),
+                    password: result.password.clone(),
+                    label: result.name.clone(),
+                    agent_id: Some(hive_protocol::AgentId(result.agent_id)),
+                });
+                session_index_by_agent.insert(result.agent_id, index);
+                success_by_agent.insert(result.agent_id, result.name.clone());
+            } else {
+                let label = self
+                    .device_auth
+                    .get(&result.agent_id)
+                    .map(DeviceAuthState::label)
+                    .unwrap_or_else(|| "需重新验证".into());
+                failure_by_agent.insert(result.agent_id, label);
+            }
+        }
+        if sessions.is_empty() {
+            self.alert_notice = Some(format!(
+                "工作台未能启动：{}。请到控制页重新验证密码，槽位已保留。",
+                if failures.is_empty() {
+                    "没有可用设备".into()
+                } else {
+                    failures.join("；")
+                }
+            ));
+            self.launch_notice = None;
+            cx.notify();
+            return;
+        }
+        let mut slots = Vec::with_capacity(workspace.template.capacity());
+        for slot in workspace.slots.iter().take(workspace.template.capacity()) {
+            if let Some(agent_id) = slot.agent_id {
+                if let Some(index) = session_index_by_agent.get(&agent_id).copied() {
+                    let name = success_by_agent
+                        .get(&agent_id)
+                        .cloned()
+                        .or_else(|| slot.name.clone())
+                        .unwrap_or_else(|| "设备".into());
+                    slots.push(LaunchSlot {
+                        label: name,
+                        note: None,
+                        session_index: Some(index),
+                    });
+                } else {
+                    let label = slot.name.clone().unwrap_or_else(|| "设备".into());
+                    let note = failure_by_agent
+                        .get(&agent_id)
+                        .cloned()
+                        .unwrap_or_else(|| "离线或未验证".into());
+                    slots.push(LaunchSlot {
+                        label,
+                        note: Some(note),
+                        session_index: None,
+                    });
+                }
+            } else {
+                slots.push(LaunchSlot {
+                    label: "空槽位".into(),
+                    note: Some("等待拖入设备".into()),
+                    session_index: None,
+                });
+            }
+        }
+        while slots.len() < workspace.template.capacity() {
+            slots.push(LaunchSlot {
+                label: "空槽位".into(),
+                note: Some("等待拖入设备".into()),
+                session_index: None,
+            });
+        }
+        let launch = ConsoleLaunch {
+            title: format!("HiveControl 控制台 — 工作台: {}", workspace.name),
+            layout: workspace.template.console_layout(),
+            sessions,
+            slots,
+            keep_disconnected_slots: true,
+        };
+        self.alert_notice = if failures.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "部分设备未通过验证，对应槽位会保持占位：{}",
+                failures.join("；")
+            ))
+        };
+        self.spawn_console(launch, ConsoleKind::Workspace(workspace_id), cx);
+    }
+
+    fn focus_console_window(&self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows::core::PCWSTR;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+            };
+            if let Ok(hwnd) = FindWindowW(windows::core::w!("HiveControlConsole"), PCWSTR::null()) {
+                if !hwnd.0.is_null() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+
+    fn slot_state(&self, slot: &WorkspaceSlot) -> DeviceAuthState {
+        let Some(agent_id) = slot.agent_id else {
+            return DeviceAuthState::Unverified;
+        };
+        if !self
+            .discovered
+            .iter()
+            .any(|device| device.agent_id == agent_id)
+        {
+            return DeviceAuthState::Error("离线".into());
+        }
+        self.device_auth
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or(DeviceAuthState::Unverified)
+    }
+
+    fn slot_name(&self, slot: &WorkspaceSlot) -> String {
+        slot.agent_id
+            .and_then(|agent_id| {
+                self.discovered
+                    .iter()
+                    .find(|device| device.agent_id == agent_id)
+                    .map(|device| device.name.clone())
+            })
+            .or_else(|| slot.name.clone())
+            .unwrap_or_else(|| "空槽位".into())
     }
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -652,10 +1373,21 @@ impl MainView {
                     Button::new("theme-toggle")
                         .ghost()
                         .xsmall()
-                        .label(if dark { "浅色" } else { "深色" })
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .icon(if dark { IconName::Sun } else { IconName::Moon })
+                        .tooltip(if dark {
+                            "切换到浅色主题"
+                        } else {
+                            "切换到深色主题"
+                        })
+                        // TitleBar marks its content area as a drag region.
+                        // A blocking hitbox here keeps Windows' WM_NCHITTEST
+                        // from returning HTCAPTION for this button, so real
+                        // mouse clicks reach GPUI instead of dragging the window.
+                        .occlude()
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.model.dark = !this.model.dark;
-                            theme::apply(this.model.dark, cx);
+                            theme::apply(this.model.dark, Some(window), cx);
+                            theme::save_dark_preference(this.model.dark);
                             cx.notify();
                         })),
                 ),
@@ -701,7 +1433,6 @@ impl MainView {
             .p_2()
             .gap_1()
             .child(nav("nav-control", IconName::Monitor, Page::Control, cx))
-            .child(nav("nav-agent", IconName::ScreenShare, Page::Agent, cx))
             .child(nav("nav-groups", IconName::Users, Page::Groups, cx))
             .child(nav("nav-settings", IconName::Settings, Page::Settings, cx))
             .child(nav("nav-about", IconName::Info, Page::About, cx))
@@ -712,509 +1443,1057 @@ impl MainView {
                     .pb_1()
                     .text_size(px(11.))
                     .text_color(theme.muted_foreground)
-                    .child("受信局域网 · Windows x64"),
+                    .child("Windows x64 · 受信局域网"),
             )
+    }
+
+    fn alert_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let alert = self.alert_notice.clone()?;
+        let theme = cx.theme().clone();
+        Some(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded(px(8.))
+                .bg(theme.warning)
+                .text_color(theme.warning_foreground)
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(alert))
+                .child(
+                    Button::new("dismiss-alert")
+                        .xsmall()
+                        .ghost()
+                        .label("关闭")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.alert_notice = None;
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     fn control_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let address_value = self.address.read(cx).value().to_string();
-        let password_value = self.password.read(cx).value().to_string();
-        let normalized_address = normalize_agent_address(&address_value);
-        let address_empty = address_value.trim().is_empty();
-        let password_empty = password_value.is_empty();
-        let can_connect = !address_empty && !password_empty && !self.console_running;
+        let agent_enabled = self.model.agent_enabled;
+        let agent_address = local_agent_address(&self.agent_listen, self.model.agent_port);
+        let agent_sink = self.model.agent_sink.clone();
         let discovering = self.discovering;
-        let running = self.console_running;
-        let remember = self.remember_password;
-        let saved_current = !normalized_address.is_empty()
-            && self.connections.password_for(&normalized_address).is_some();
-        let last_saved_password = self.connections.last_password().map(str::to_owned);
+        let devices = self.discovered.clone();
+        let console_running = self.console_running;
 
-        let local_name = std::env::var("COMPUTERNAME").ok();
-        let devices = self
-            .discovered
-            .clone()
-            .into_iter()
-            .filter(|device| {
-                local_name
-                    .as_deref()
-                    .is_none_or(|name| !device.name.eq_ignore_ascii_case(name))
-            })
-            .collect::<Vec<_>>();
-        let has_devices = !devices.is_empty();
-        let rows: Vec<AnyElement> = devices
-            .into_iter()
-            .enumerate()
-            .map(|(index, device)| {
-                let displays = device
-                    .displays
-                    .iter()
-                    .map(|display| format!("{} {}×{}", display.name, display.width, display.height))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let sink_status = device
-                    .sink_status
-                    .as_ref()
-                    .map(format_sink_status)
-                    .unwrap_or_else(|| "等待 Agent 上报".into());
-                let address = normalize_agent_address(&device.address);
-                let saved = self.connections.password_for(&address).map(str::to_owned);
-                let password = saved
-                    .clone()
-                    .or_else(|| (!password_value.is_empty()).then(|| password_value.clone()))
-                    .or_else(|| last_saved_password.clone());
-                let password_hint = if saved.is_some() {
-                    " · 密码已保存"
-                } else if password.is_some() {
-                    " · 将使用当前密码"
-                } else {
-                    " · 首次需输入密码"
-                };
-                let button_label = if password.is_some() {
-                    "连接"
-                } else {
-                    "选择"
-                };
-                let device_name = device.name.clone();
-                let select_device = device.clone();
+        let toggle = if agent_enabled {
+            Button::new("agent-toggle").danger().label("关闭被控")
+        } else {
+            Button::new("agent-toggle").primary().label("开启被控")
+        }
+        .on_click(
+            cx.listener(|this, _, _, cx| this.apply_agent_settings(!this.model.agent_enabled, cx)),
+        );
 
-                h_flex()
-                    .id(("discovered", index))
-                    .w_full()
-                    .px_4()
-                    .py_3()
-                    .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(device.name.clone()),
-                            )
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(
-                                format!(
-                                    "{} · {} · Sink: {}{}",
-                                    device.address, displays, sink_status, password_hint
+        let mut device_rows: Vec<AnyElement> = Vec::new();
+        for (index, device) in devices.iter().enumerate() {
+            let state = self
+                .device_auth
+                .get(&device.agent_id)
+                .cloned()
+                .unwrap_or(DeviceAuthState::Unverified);
+            let state_label = state.label();
+            let state_color = state.color(&theme);
+            let verifying = state.is_verifying();
+            let displays = device
+                .displays
+                .iter()
+                .map(|display| format!("{} {}×{}", display.name, display.width, display.height))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let sink = device
+                .sink_status
+                .as_ref()
+                .map(format_sink_status)
+                .unwrap_or_else(|| "等待上报 Sink".into());
+            let password_input = self.device_passwords.get(&device.agent_id).cloned();
+            let verify_device = device.clone();
+            let connect_device = device.clone();
+            let verify_label = if state.is_available() {
+                "重新验证"
+            } else {
+                "验证"
+            };
+
+            let mut row = h_flex()
+                .id(("device-row", index))
+                .w_full()
+                .px_4()
+                .py_3()
+                .gap_4()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(device.name.clone()),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(div().size(px(7.)).rounded_full().bg(state_color))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(state_color)
+                                                .child(state_label),
+                                        ),
                                 ),
-                            )),
-                    )
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{} · {}", device.address, displays)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("Sink: {sink}")),
+                        ),
+                );
+            if let Some(password_input) = password_input {
+                row = row.child(
+                    Input::new(&password_input)
+                        .w(px(190.))
+                        .mask_toggle()
+                        .disabled(verifying),
+                );
+            }
+            row = row.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
                     .child(
-                        Button::new(("use-discovered", index))
+                        Button::new(("verify-device", index))
                             .small()
-                            .primary()
-                            .label(button_label)
-                            .disabled(running)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(password) = password.clone() {
-                                    this.launch_console_for(
-                                        address.clone(),
-                                        password,
-                                        device_name.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    this.select_device(select_device.clone(), window, cx);
-                                }
+                            .ghost()
+                            .label(verify_label)
+                            .disabled(verifying)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_verify_device(verify_device.clone(), false, cx);
                             })),
                     )
+                    .child(
+                        Button::new(("connect-device", index))
+                            .small()
+                            .primary()
+                            .label(if console_running {
+                                "切换连接"
+                            } else {
+                                "连接"
+                            })
+                            .disabled(verifying)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_verify_device(connect_device.clone(), true, cx);
+                            })),
+                    ),
+            );
+            device_rows.push(row.into_any_element());
+        }
+
+        let mut root = v_flex().size_full().overflow_y_scrollbar().child(
+            v_flex()
+                .w_full()
+                .max_w(px(980.))
+                .mx_auto()
+                .p_6()
+                .gap_4()
+                .child(page_heading(
+                    "控制中心",
+                    "本机被控设置与局域网可被控设备；认证成功的设备可在「工作台」拖拽编排",
+                    &theme,
+                )),
+        );
+        if let Some(alert) = self.alert_banner(cx) {
+            root = root.child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(980.))
+                    .mx_auto()
+                    .px_6()
+                    .child(alert),
+            );
+        }
+        root.child(
+            v_flex()
+                .w_full()
+                .max_w(px(980.))
+                .mx_auto()
+                .px_6()
+                .pb_6()
+                .gap_4()
+                .child(
+                    group(&theme)
+                        .p_4()
+                        .gap_4()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("本机被控"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child(if agent_enabled {
+                                                    "已开启。局域网中的其他 HiveControl 可发现并连接本机。"
+                                                } else {
+                                                    "关闭时不会监听控制端口，也不会被局域网主控发现。"
+                                                }),
+                                        ),
+                                )
+                                .child(toggle),
+                        )
+                        .child(divider(&theme))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_4()
+                                .items_end()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(field_label("本机名称", &theme))
+                                        .child(Input::new(&self.agent_name).w_full()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(260.))
+                                        .gap_1()
+                                        .child(field_label("连接密码", &theme))
+                                        .child(
+                                            Input::new(&self.agent_password)
+                                                .w_full()
+                                                .mask_toggle(),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("save-agent")
+                                        .primary()
+                                        .label("保存设置")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.apply_agent_settings(this.model.agent_enabled, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("本机地址：")
+                                .child(
+                                    div()
+                                        .text_color(theme.foreground)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(agent_address),
+                                )
+                                .child("· 密码留空表示无密码"),
+                        )
+                        .child(info_row("当前状态", &agent_sink, &theme)),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("局域网可被控设备"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child("设备名称由被控端自己设置；输入密码验证成功后标记为可用"),
+                                ),
+                        )
+                        .child(
+                            Button::new("discover-agents")
+                                .small()
+                                .ghost()
+                                .label(if discovering { "搜索中…" } else { "刷新发现" })
+                                .disabled(discovering)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_devices(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    group(&theme)
+                        .overflow_hidden()
+                        .when(device_rows.is_empty(), |element| {
+                            element.child(
+                                div()
+                                    .p_6()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("尚未发现可被控设备。请确认对方已开启被控并放行防火墙端口。"),
+                            )
+                        })
+                        .children(device_rows),
+                )
+                .when_some(self.launch_notice.clone(), |element, notice| {
+                    element.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(notice),
+                    )
+                }),
+        )
+        .into_any_element()
+    }
+
+    fn groups_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let weak = cx.entity().downgrade();
+        let active_id = self.workspaces.active;
+        let active_workspace = self.workspaces.active_workspace().cloned();
+        let selected_template = self.selected_template;
+        let console_running = self.console_running;
+
+        let template_cards: Vec<AnyElement> = LayoutTemplate::ALL
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, template)| {
+                let selected = template == selected_template;
+                v_flex()
+                    .id(("layout-template", index))
+                    .w(px(132.))
+                    .p_2()
+                    .gap_1()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if selected {
+                        theme.primary
+                    } else {
+                        theme.border
+                    })
+                    .bg(if selected {
+                        theme.accent
+                    } else {
+                        theme.colors.list
+                    })
+                    .cursor_pointer()
+                    .child(template_preview(template, 112., 56., &theme, selected))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(template.short_label()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} 屏", template.capacity())),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_template = template;
+                        cx.notify();
+                    }))
                     .into_any_element()
             })
             .collect();
-        v_flex()
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
+
+        let workspace_rows: Vec<AnyElement> = self
+            .workspaces
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, workspace)| {
+                let selected = Some(workspace.id) == active_id;
+                let id = workspace.id;
+                let assigned = workspace
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.agent_id.is_some())
+                    .count();
+                h_flex()
+                    .id(("workspace-row", index))
                     .w_full()
-                    .max_w(px(820.))
-                    .mx_auto()
-                    .p_6()
-                    .gap_4()
-                    .child(page_heading(
-                        "远程控制台",
-                        "连接局域网 Agent，在低延迟原生窗口中查看和操作 1/4/9 宫格",
-                        &theme,
-                    ))
+                    .px_2()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .justify_between()
+                    .items_center()
+                    .when(selected, |element| element.bg(theme.sidebar_accent))
+                    .hover(|style| style.bg(theme.accent))
                     .child(
-                        group(&theme)
-                            .p_4()
-                            .gap_4()
+                        v_flex()
+                            .min_w(px(0.))
                             .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .items_end()
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("当前设备"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(if address_empty {
-                                                        "请从下方局域网设备列表选择".to_owned()
-                                                    } else {
-                                                        normalized_address.clone()
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .w(px(290.))
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("连接密码"),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(
-                                                        Input::new(&self.password)
-                                                            .flex_1()
-                                                            .mask_toggle()
-                                                            .disabled(running),
-                                                    )
-                                                    .child(
-                                                        Checkbox::new("remember-password")
-                                                            .label("记住密码")
-                                                            .checked(remember)
-                                                            .disabled(running)
-                                                            .on_click(cx.listener(
-                                                                |this, checked: &bool, _, cx| {
-                                                                    this.remember_password = *checked;
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .when(saved_current, |element| {
-                                                element.child(
-                                                    Button::new("forget-saved-password")
-                                                        .small()
-                                                        .ghost()
-                                                        .label("清除已保存密码")
-                                                        .disabled(running)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.connections.forget(&normalized_address);
-                                                                this.connections.save();
-                                                                this.password.update(
-                                                                    cx,
-                                                                    |input, cx| {
-                                                                        input.set_value("", window, cx)
-                                                                    },
-                                                                );
-                                                                this.launch_notice = Some(
-                                                                    "已清除该地址的保存密码".into(),
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("connect-console")
-                                            .primary()
-                                            .label(if running { "控制台运行中" } else { "打开控制台" })
-                                            .disabled(!can_connect)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.launch_console(cx);
-                                            })),
-                                    ),
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .overflow_hidden()
+                                    .child(workspace.name.clone()),
                             )
-                            .when_some(self.launch_notice.clone(), |element, notice| {
-                                element.child(
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                format!(
+                                    "{} · {}/{} 槽位",
+                                    workspace.template.short_label(),
+                                    assigned,
+                                    workspace.template.capacity()
+                                ),
+                            )),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_workspace(id, window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        let available_devices: Vec<DiscoveredDevice> = self
+            .discovered
+            .iter()
+            .filter(|device| {
+                self.device_auth
+                    .get(&device.agent_id)
+                    .is_some_and(DeviceAuthState::is_available)
+            })
+            .cloned()
+            .collect();
+        let pending_devices: Vec<DiscoveredDevice> = self
+            .discovered
+            .iter()
+            .filter(|device| {
+                !self
+                    .device_auth
+                    .get(&device.agent_id)
+                    .is_some_and(DeviceAuthState::is_available)
+            })
+            .cloned()
+            .collect();
+
+        let available_cards: Vec<AnyElement> = if available_devices.is_empty() {
+            vec![div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("暂无可用设备：请先在控制页完成密码验证")
+                .into_any_element()]
+        } else {
+            available_devices
+                .iter()
+                .enumerate()
+                .map(|(index, device)| {
+                    let label = device.name.clone();
+                    let address = device.address.clone();
+                    let agent_id = device.agent_id;
+                    let selected = self.selected_device == Some(agent_id);
+                    h_flex()
+                        .id(("device-drag", index))
+                        .w_full()
+                        .px_2()
+                        .py_2()
+                        .gap_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if selected {
+                            theme.primary
+                        } else {
+                            theme.border
+                        })
+                        .bg(if selected {
+                            theme.accent
+                        } else {
+                            theme.colors.list
+                        })
+                        .cursor_pointer()
+                        .child(
+                            v_flex()
+                                .min_w(px(0.))
+                                .child(
                                     div()
                                         .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(notice),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(label.clone()),
                                 )
-                            }),
-                    )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(address),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            startup_event(
+                                "info",
+                                "workbench",
+                                &format!("select device {agent_id}"),
+                            );
+                            this.selected_device = if this.selected_device == Some(agent_id) {
+                                None
+                            } else {
+                                Some(agent_id)
+                            };
+                            cx.notify();
+                        }))
+                        .on_drag(
+                            DeviceDrag {
+                                agent_id,
+                                label: label.clone(),
+                            },
+                            |drag, _, _, cx| {
+                                startup_event(
+                                    "info",
+                                    "workbench",
+                                    &format!("drag start {}", drag.label),
+                                );
+                                let label = drag.label.clone();
+                                cx.new(|_| DragChip { label })
+                            },
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        let pending_rows: Vec<AnyElement> = pending_devices
+            .iter()
+            .enumerate()
+            .map(|(index, device)| {
+                let state = self
+                    .device_auth
+                    .get(&device.agent_id)
+                    .cloned()
+                    .unwrap_or(DeviceAuthState::Unverified);
+                let color = state.color(&theme);
+                let label = state.label();
+                let verifying = state.is_verifying();
+                let password_input = self.device_passwords.get(&device.agent_id).cloned();
+                let verify_device = device.clone();
+                let mut row = v_flex()
+                    .id(("pending-device", index))
+                    .w_full()
+                    .p_2()
+                    .gap_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
                     .child(
                         h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(device.name.clone()),
+                            )
+                            .child(div().text_xs().text_color(color).child(label)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(device.address.clone()),
+                    );
+                if let Some(password_input) = password_input {
+                    row = row.child(
+                        Input::new(&password_input)
                             .w_full()
+                            .mask_toggle()
+                            .disabled(verifying),
+                    );
+                }
+                row.child(
+                    Button::new(("pending-verify", index))
+                        .small()
+                        .primary()
+                        .label(if verifying {
+                            "验证中…"
+                        } else {
+                            "重新验证"
+                        })
+                        .disabled(verifying)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_verify_device(verify_device.clone(), false, cx);
+                        })),
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        let mut pool_panel = v_flex()
+            .w(px(272.))
+            .flex_none()
+            .gap_3()
+            .child(
+                group(&theme)
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        h_flex()
                             .justify_between()
                             .items_center()
                             .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("局域网设备"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("打开“允许被控”的设备会自动显示，每 5 秒自动刷新"),
-                                    ),
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("工作台列表"),
                             )
                             .child(
-                                Button::new("discover-agents")
-                                    .small()
-                                    .ghost()
-                                    .label(if discovering { "搜索中…" } else { "刷新发现" })
-                                    .disabled(discovering)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_devices(cx);
+                                Button::new("new-workspace")
+                                    .xsmall()
+                                    .primary()
+                                    .label("新建")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.create_workspace(selected_template, window, cx);
                                     })),
                             ),
                     )
+                    .when(workspace_rows.is_empty(), |element| {
+                        element.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("选择上方布局模板后点击「新建」"),
+                        )
+                    })
+                    .children(workspace_rows)
+                    .child(divider(&theme))
                     .child(
-                        group(&theme)
-                            .overflow_hidden()
-                            .when(!has_devices, |element| {
-                                element.child(
-                                    div()
-                                        .p_6()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child("尚未发现设备。请确认 Agent 已开启“允许被控”并放行防火墙端口。"),
-                                )
-                            })
-                            .children(rows),
-                    )                    .child(
-                        group(&theme)
-                            .p_4()
-                            .gap_3()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("控制台能力"))
-                            .child(info_row("布局", "1 路、4 宫格、9 宫格；单路放大与还原", &theme))
-                            .child(info_row("策略", "聚焦单机、聚焦广播、全局镜像、全局独占捕获、暂停与释放全部按键", &theme))
-                            .child(info_row("安全热键", "Ctrl+Alt+Shift+P 暂停/恢复；Ctrl+Alt+Shift+Backspace 释放全部并恢复本机输入", &theme))
-                            .child(info_row("显示", "原生 D3D11 子窗口，直接呈现 GPU 解码表面", &theme)),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Input::new(&self.workspace_name).flex_1())
+                            .child(
+                                Button::new("rename-workspace")
+                                    .small()
+                                    .ghost()
+                                    .label("改名")
+                                    .disabled(active_id.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rename_workspace(cx);
+                                    })),
+                            ),
                     ),
             )
-            .into_any_element()
-    }
-    fn set_agent_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let password = self.agent_password.read(cx).value().to_string();
-        if enabled && password.len() < 4 {
-            self.model.status_message = "连接密码至少需要 4 个字符".into();
-            cx.notify();
-            return;
+            .child(
+                group(&theme)
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("可用设备（可拖拽）"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("拖拽设备到槽位；或点击选中设备后在槽位点「放入」"),
+                    )
+                    .child(v_flex().w_full().gap_2().children(available_cards)),
+            );
+        if !pending_rows.is_empty() {
+            pool_panel = pool_panel.child(
+                group(&theme)
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("待验证 / 需处理设备"),
+                    )
+                    .children(pending_rows),
+            );
         }
-        let config = AgentConfigFile {
-            enabled,
-            listen: DEFAULT_LISTEN.into(),
-            password,
-        };
-        let previous_enabled = self.model.agent_enabled;
-        let result = save_agent_config(&config);
-        match result {
-            Ok(SaveOutcome::Applied) if enabled => {
-                if self.service_managed {
-                    self.stop_local_agent();
-                    self.model.agent_enabled = true;
-                    self.model.agent_sink = "等待本机 Agent 服务上报 Sink 状态".into();
-                    self.model.status_message =
-                        "已保存允许被控配置，后台服务将启动采集工作进程".into();
-                } else {
-                    self.stop_local_agent();
-                    match LocalAgent::start() {
-                        Ok(agent) => {
-                            self.local_agent = Some(agent);
-                            startup_event("info", "agent", "portable local Agent worker started");
-                            self.model.agent_enabled = true;
-                            self.model.agent_sink =
-                                "便携模式已启动，等待本机 Agent 上报 Sink 状态".into();
-                            self.model.status_message =
-                                "已启动本机被控（便携模式）；关闭窗口后仍会在托盘运行".into();
-                        }
-                        Err(error) => {
-                            startup_event(
-                                "error",
-                                "agent",
-                                &format!("portable local Agent start failed: {error:#}"),
-                            );
-                            self.model.agent_enabled = false;
-                            self.model.agent_sink = "允许被控已关闭".into();
-                            self.model.status_message = format!("启动本机被控失败：{error:#}");
-                        }
+        pool_panel = pool_panel.child(
+            div()
+                .id("slot-trash")
+                .w_full()
+                .p_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("把已放置的槽位拖到这里可移除")
+                .on_drop({
+                    let this = weak.clone();
+                    move |drag: &SlotDrag, _, cx| {
+                        let this = this.clone();
+                        let slot = drag.slot;
+                        let _ = this.update(cx, |this, cx| {
+                            this.clear_workspace_slot(slot, cx);
+                        });
                     }
-                }
-            }
-            Ok(SaveOutcome::Applied) => {
-                self.stop_local_agent();
-                self.model.agent_enabled = false;
-                self.model.agent_sink = "允许被控已关闭".into();
-                self.model.status_message = "已关闭允许被控".into();
-            }
-            Ok(SaveOutcome::ElevationRequested) => {
-                self.model.agent_enabled = enabled;
-                self.model.agent_sink = if enabled {
-                    "等待管理员写入被控配置".into()
-                } else {
-                    "允许被控已关闭".into()
-                };
-                self.model.status_message = "已请求管理员权限，请在 UAC 提示中确认".into();
-            }
-            Err(error) => {
-                self.model.agent_enabled = previous_enabled;
-                self.model.status_message = format!("保存被控配置失败：{error:#}");
-            }
-        }
-        cx.notify();
-    }
+                }),
+        );
 
-    fn stop_local_agent(&mut self) {
-        if let Some(mut agent) = self.local_agent.take() {
-            agent.stop();
-            startup_event("info", "agent", "portable local Agent worker stopped");
-        }
-    }
-    fn agent_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        let enabled = self.model.agent_enabled;
-        let toggle = if enabled {
-            Button::new("agent-toggle")
-                .danger()
-                .label("关闭被控")
-                .on_click(cx.listener(|this, _, _, cx| this.set_agent_enabled(false, cx)))
+        let workspace_panel: AnyElement = if let Some(workspace) = active_workspace {
+            let workspace_id = workspace.id;
+            let rects = workspace.template.slot_rects();
+            let slots: Vec<AnyElement> = rects
+                .iter()
+                .enumerate()
+                .map(|(slot_index, rect)| {
+                    let slot = workspace.slots.get(slot_index).cloned().unwrap_or_default();
+                    let state = self.slot_state(&slot);
+                    let color = if slot.is_empty() {
+                        theme.muted_foreground
+                    } else {
+                        state.color(&theme)
+                    };
+                    let label = self.slot_name(&slot);
+                    let address = slot.address.clone().unwrap_or_default();
+                    let note = if slot.is_empty() {
+                        "拖入可用设备".to_owned()
+                    } else {
+                        state.label()
+                    };
+                    let left = rect.x * CANVAS_W + SLOT_GAP / 2.0;
+                    let top = rect.y * CANVAS_H + SLOT_GAP / 2.0;
+                    let width = (rect.w * CANVAS_W - SLOT_GAP).max(36.0);
+                    let height = (rect.h * CANVAS_H - SLOT_GAP).max(32.0);
+                    let mut slot_element = v_flex()
+                        .id(("workspace-slot", slot_index))
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width))
+                        .h(px(height))
+                        .p_2()
+                        .gap_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(color)
+                        .bg(theme.colors.list)
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .overflow_hidden()
+                                        .child(label.clone()),
+                                )
+                                .when(!slot.is_empty(), |element| {
+                                    element.child(
+                                        Button::new(("slot-clear", slot_index))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.clear_workspace_slot(slot_index, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .overflow_hidden()
+                                .child(if address.is_empty() {
+                                    format!("槽位 {}", slot_index + 1)
+                                } else {
+                                    address
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(color)
+                                .overflow_hidden()
+                                .child(note),
+                        );
+                    if let Some(selected_device) = self.selected_device {
+                        slot_element = slot_element.child(
+                            Button::new(("slot-assign", slot_index))
+                                .xsmall()
+                                .primary()
+                                .label("放入")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.assign_device_to_slot(slot_index, selected_device, cx);
+                                })),
+                        );
+                    }
+                    if !slot.is_empty() {
+                        let drag_label = label.clone();
+                        slot_element = slot_element.on_drag(
+                            SlotDrag {
+                                workspace_id,
+                                slot: slot_index,
+                                label: drag_label,
+                            },
+                            |drag, _, _, cx| {
+                                let label = drag.label.clone();
+                                cx.new(|_| DragChip { label })
+                            },
+                        );
+                    }
+                    slot_element = slot_element
+                        .on_drop({
+                            let this = weak.clone();
+                            move |drag: &DeviceDrag, _, cx| {
+                                let this = this.clone();
+                                let agent_id = drag.agent_id;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.assign_device_to_slot(slot_index, agent_id, cx);
+                                });
+                            }
+                        })
+                        .on_drop({
+                            let this = weak.clone();
+                            move |drag: &SlotDrag, _, cx| {
+                                let this = this.clone();
+                                let drag = drag.clone();
+                                let _ = this.update(cx, |this, cx| {
+                                    this.swap_workspace_slots(
+                                        drag.workspace_id,
+                                        drag.slot,
+                                        slot_index,
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    slot_element.into_any_element()
+                })
+                .collect();
+
+            let template_diff = workspace.template != selected_template;
+            v_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_3()
+                .child(
+                    group(&theme)
+                        .p_3()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .min_w(px(0.))
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(workspace.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    workspace.template.label(),
+                                                    workspace.template.description()
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(template_diff, |element| {
+                                            element.child(
+                                                Button::new("apply-template")
+                                                    .small()
+                                                    .ghost()
+                                                    .label(format!(
+                                                        "套用 {}",
+                                                        selected_template.short_label()
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.apply_selected_template(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("delete-workspace")
+                                                .small()
+                                                .danger()
+                                                .label("删除")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.delete_active_workspace(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("start-workspace")
+                                                .small()
+                                                .primary()
+                                                .label(if console_running {
+                                                    "控制窗口运行中"
+                                                } else {
+                                                    "启动工作台"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.launch_workspace(workspace_id, cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("拖设备到槽位 → 槽位间拖动可互换 → 同一设备可重复放置"),
+                        ),
+                )
+                .child(
+                    group(&theme).p_3().child(
+                        div().w_full().overflow_x_scrollbar().child(
+                            div()
+                                .relative()
+                                .w(px(CANVAS_W))
+                                .h(px(CANVAS_H))
+                                .rounded(px(6.))
+                                .bg(theme.colors.muted)
+                                .children(slots),
+                        ),
+                    ),
+                )
+                .into_any_element()
         } else {
-            Button::new("agent-toggle")
-                .primary()
-                .label("开启被控")
-                .on_click(cx.listener(|this, _, _, cx| this.set_agent_enabled(true, cx)))
+            group(&theme)
+                .flex_1()
+                .p_8()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("还没有工作台"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("在上方选择布局模板，然后在左侧点击「新建」"),
+                        ),
+                )
+                .into_any_element()
         };
 
+        let mut sections: Vec<AnyElement> = vec![v_flex()
+            .w_full()
+            .p_6()
+            .gap_4()
+            .child(page_heading(
+                "工作台与布局",
+                "布局只是模板；同一模板可以创建多个工作台实例，编排后启动独立控制窗口",
+                &theme,
+            ))
+            .into_any_element()];
+        if let Some(alert) = self.alert_banner(cx) {
+            sections.push(v_flex().w_full().px_6().child(alert).into_any_element());
+        }
+        sections.push(
+            v_flex()
+                .w_full()
+                .px_6()
+                .pb_6()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("布局模板"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("选择模板后点击左侧「新建」创建实例"),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(template_cards),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_4()
+                        .items_start()
+                        .child(pool_panel)
+                        .child(workspace_panel),
+                )
+                .into_any_element(),
+        );
         v_flex()
             .size_full()
             .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(760.))
-                    .mx_auto()
-                    .p_6()
-                    .gap_4()
-                    .child(page_heading("本机被控", "允许其他 HiveControl Host 控制这台电脑", &theme))
-                    .child(
-                        group(&theme)
-                            .p_4()
-                            .gap_4()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(div().font_weight(FontWeight::MEDIUM).child("允许被控"))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(if enabled {
-                                                        "正在监听局域网连接；被控期间本机不能作为 Host。"
-                                                    } else {
-                                                        "关闭时不会监听控制端口。"
-                                                    }),
-                                            ),
-                                    )
-                                    .child(toggle),
-                            )
-                            .child(divider(&theme))
-                            .child(info_row("监听端口", &format!("TCP {} · UDP {}", self.model.agent_port, self.model.agent_port + 1), &theme))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("连接密码"),
-                                    )
-                                    .child(
-                                        Input::new(&self.agent_password)
-                                            .w(px(260.))
-                                            .mask_toggle(),
-                                    ),
-                            )
-                            .child(info_row("当前 Sink", &self.model.agent_sink, &theme))
-                            .child(info_row("权限", "后台服务监视配置，并在活动桌面会话中启动采集与输入工作进程", &theme)),
-                    )
-                    .child(
-                        group(&theme)
-                            .p_4()
-                            .gap_3()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("安全边界"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("受信局域网与密码认证；被控期间本地 Sink 配置只读。切换 Sink、暂停或断线均先释放全部按键。"),
-                            ),
-                    ),
-            )
+            .children(sections)
             .into_any_element()
     }
 
-    fn groups_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
-        v_flex()
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .max_w(px(760.))
-                    .w_full()
-                    .mx_auto()
-                    .p_6()
-                    .gap_4()
-                    .child(page_heading(
-                        "设备分组",
-                        "分组在控制台中按当前连接动态编辑，不依赖 Agent 端配置",
-                        &theme,
-                    ))
-                    .child(
-                        group(&theme)
-                            .p_4()
-                            .gap_3()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("使用方式"))
-                            .child(info_row("1. 连接设备", "在“控制”页输入地址和密码并打开控制台", &theme))
-                            .child(info_row("2. 新建分组", "在控制台菜单“分组 → 新建分组”创建命名集合", &theme))
-                            .child(info_row("3. 编辑成员", "点击视频 tile 设焦点，再从“分组”菜单加入或移出当前分组", &theme))
-                            .child(info_row("4. 指定重放", "使用“指定当前分组重放”或“聚焦广播到当前分组”", &theme))
-                            .child(info_row("5. 切换当前分组", "菜单“切换当前分组”循环选择要编辑或重放的分组", &theme)),
-                    )
-                    .child(
-                        group(&theme)
-                            .p_4()
-                            .gap_3()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("安全约束"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("多机广播仍要求目标显示分辨率一致；调整模式或目标集合时 Host 会先释放全部按键并等待 InputSafe。"),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         v_flex()
@@ -1345,7 +2624,8 @@ impl MainView {
                                             })),
                                     ),
                             ),
-                    ),            )
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1378,7 +2658,7 @@ impl MainView {
                             ))
                             .child(info_row(
                                 "开发状态",
-                                "真实发现、GPU 视频、控制台、分组、剪贴板、分辨率对齐与服务监督器均已接入；KM04 实物待验收",
+                                "真实发现、GPU 视频、工作台布局、多槽位镜像、托盘、剪贴板、分辨率对齐与服务监督器均已接入",
                                 &theme,
                             ))
                             .child(info_row(
@@ -1398,6 +2678,20 @@ impl MainView {
         } else {
             theme.muted_foreground
         };
+        let console_text = match &self.console_kind {
+            Some(ConsoleKind::Single(id)) => self
+                .discovered
+                .iter()
+                .find(|device| device.agent_id == *id)
+                .map(|device| format!("单屏控制：{}", device.name))
+                .unwrap_or_else(|| "单屏控制中".into()),
+            Some(ConsoleKind::Workspace(id)) => self
+                .workspaces
+                .get(*id)
+                .map(|workspace| format!("工作台：{}", workspace.name))
+                .unwrap_or_else(|| "工作台运行中".into()),
+            None => "控制窗口未打开".into(),
+        };
         h_flex()
             .h(px(28.))
             .w_full()
@@ -1412,13 +2706,21 @@ impl MainView {
             .child(
                 h_flex()
                     .gap_1p5()
+                    .items_center()
                     .child(div().size(px(7.)).rounded_full().bg(console_color))
-                    .child(if self.console_running {
-                        "控制台运行中"
-                    } else {
-                        "控制台未打开"
-                    }),
+                    .child(console_text),
             )
+            .when(self.console_running, |element| {
+                element.child(
+                    Button::new("focus-console")
+                        .xsmall()
+                        .ghost()
+                        .label("显示控制窗口")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.focus_console_window();
+                        })),
+                )
+            })
             .child(format!(
                 "发现 {} 台{}",
                 self.discovered.len(),
@@ -1448,7 +2750,6 @@ impl Render for MainView {
         let page = self.model.page;
         let content = match page {
             Page::Control => self.control_page(cx),
-            Page::Agent => self.agent_page(cx),
             Page::Groups => self.groups_page(cx),
             Page::Settings => self.settings_page(cx),
             Page::About => self.about_page(cx),
@@ -1470,71 +2771,10 @@ impl Render for MainView {
     }
 }
 
-fn start_discovery(sender: futures_mpsc::UnboundedSender<UiMessage>) {
-    std::thread::Builder::new()
-        .name("hive-discovery-ui".into())
-        .spawn(move || {
-            let result = (|| -> Result<Vec<DiscoveredDevice>, String> {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| format!("build discovery runtime: {error}"))?;
-                let targets = default_ipv4_targets(DEFAULT_DISCOVERY_PORT);
-                let found = runtime
-                    .block_on(discover_once(
-                        "0.0.0.0:0"
-                            .parse()
-                            .map_err(|error| format!("bind discovery socket: {error}"))?,
-                        &targets,
-                        std::time::Duration::from_millis(900),
-                    ))
-                    .map_err(|error| format!("{error}"))?;
-                Ok(found
-                    .into_iter()
-                    .filter(|agent| agent.reply.agent_enabled)
-                    .map(|agent| DiscoveredDevice {
-                        address: format!("{}:{}", agent.address.ip(), agent.reply.tcp_port),
-                        name: agent.reply.name,
-                        displays: agent.reply.displays,
-                        sink_status: agent.reply.sink_status,
-                    })
-                    .collect())
-            })();
-            let _ = sender.unbounded_send(UiMessage::Discovery(result));
-        })
-        .ok();
-}
-fn format_sink_status(status: &SinkStatus) -> String {
-    let desired = match status.desired {
-        SinkSelection::Software => "软件重放",
-        SinkSelection::Km04 => "KM04 硬件重放",
-        SinkSelection::Km04WithSoftwareFallback => "KM04 硬件重放（允许回退）",
-    };
-    let active = match status.active {
-        Some(SinkKind::Software) => "软件重放",
-        Some(SinkKind::Km04) => "KM04 硬件重放",
-        None => "未检测到 KM04",
-    };
-    let mut summary = format!("{active}（期望：{desired}）");
-    if status.fallback_active {
-        summary.push_str(" · 软件回退中");
-    }
-    if status.faulted {
-        summary.push_str(" · 故障锁定");
-    }
-    if status.error_count > 0 {
-        summary.push_str(&format!(" · 可能被拦截/错误计数 {}", status.error_count));
-    }
-    if !status.hardware_present && status.desired != SinkSelection::Software {
-        summary.push_str(" · 未检测到硬件");
-    }
-    summary
-}
 fn page_name(page: Page) -> &'static str {
     match page {
         Page::Control => "控制",
-        Page::Agent => "本机",
-        Page::Groups => "分组",
+        Page::Groups => "工作台",
         Page::Settings => "设置",
         Page::About => "关于",
     }
@@ -1569,6 +2809,13 @@ fn divider(theme: &Theme) -> impl IntoElement {
     div().w_full().h_px().bg(theme.border)
 }
 
+fn field_label(label: &'static str, theme: &Theme) -> impl IntoElement {
+    div()
+        .text_sm()
+        .text_color(theme.muted_foreground)
+        .child(label)
+}
+
 fn info_row(label: &'static str, value: &str, theme: &Theme) -> impl IntoElement {
     h_flex()
         .w_full()
@@ -1587,4 +2834,158 @@ fn info_row(label: &'static str, value: &str, theme: &Theme) -> impl IntoElement
                 .text_align(TextAlign::Right)
                 .child(value.to_owned()),
         )
+}
+
+fn template_preview(
+    template: LayoutTemplate,
+    width: f32,
+    height: f32,
+    theme: &Theme,
+    selected: bool,
+) -> Div {
+    let rects = template.slot_rects();
+    let cells = rects.into_iter().map(|rect| {
+        div()
+            .absolute()
+            .left(px(rect.x * width + 1.0))
+            .top(px(rect.y * height + 1.0))
+            .w(px((rect.w * width - 2.0).max(2.0)))
+            .h(px((rect.h * height - 2.0).max(2.0)))
+            .rounded(px(2.))
+            .bg(theme.accent)
+            .border_1()
+            .border_color(if selected {
+                theme.primary
+            } else {
+                theme.border
+            })
+    });
+    div()
+        .relative()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(4.))
+        .bg(theme.colors.muted)
+        .overflow_hidden()
+        .children(cells)
+}
+
+fn format_sink_status(status: &SinkStatus) -> String {
+    let desired = match status.desired {
+        SinkSelection::Software => "软件重放",
+        SinkSelection::Km04 => "KM04 硬件重放",
+        SinkSelection::Km04WithSoftwareFallback => "KM04 硬件重放（允许回退）",
+    };
+    let active = match status.active {
+        Some(SinkKind::Software) => "软件重放",
+        Some(SinkKind::Km04) => "KM04 硬件重放",
+        None => "未检测到 KM04",
+    };
+    let mut summary = format!("{active}（期望：{desired}）");
+    if status.fallback_active {
+        summary.push_str(" · 软件回退中");
+    }
+    if status.faulted {
+        summary.push_str(" · 故障锁定");
+    }
+    if status.error_count > 0 {
+        summary.push_str(&format!(" · 可能被拦截 错误计数 {}", status.error_count));
+    }
+    if !status.hardware_present && status.desired != SinkSelection::Software {
+        summary.push_str(" · 未检测到硬件");
+    }
+    summary
+}
+
+fn start_discovery(sender: futures_mpsc::UnboundedSender<UiMessage>) {
+    std::thread::Builder::new()
+        .name("hive-discovery-ui".into())
+        .spawn(move || {
+            let result = (|| -> Result<Vec<DiscoveredDevice>, String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("build discovery runtime: {error}"))?;
+                let targets = default_ipv4_targets(DEFAULT_DISCOVERY_PORT);
+                let found = runtime
+                    .block_on(discover_once(
+                        "0.0.0.0:0"
+                            .parse()
+                            .map_err(|error| format!("bind discovery socket: {error}"))?,
+                        &targets,
+                        Duration::from_millis(900),
+                    ))
+                    .map_err(|error| format!("{error}"))?;
+                Ok(found
+                    .into_iter()
+                    .filter(|agent| agent.reply.agent_enabled)
+                    .map(|agent| DiscoveredDevice {
+                        agent_id: agent.reply.agent_id,
+                        address: format!("{}:{}", agent.address.ip(), agent.reply.tcp_port),
+                        name: agent.reply.name,
+                        displays: agent.reply.displays,
+                        sink_status: agent.reply.sink_status,
+                    })
+                    .collect())
+            })();
+            let _ = sender.unbounded_send(UiMessage::Discovery(result));
+        })
+        .ok();
+}
+
+async fn verify_credentials_async(address: &str, password: &str) -> VerifyOutcome {
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        AgentClient::verify(address, password),
+    )
+    .await
+    {
+        Ok(Ok(_client)) => VerifyOutcome::Ok,
+        Ok(Err(ClientError::Rejected(ControlReject::BadPassword))) => {
+            VerifyOutcome::BadPassword("密码错误".into())
+        }
+        Ok(Err(ClientError::Rejected(ControlReject::Occupied))) => {
+            VerifyOutcome::Rejected("目标正被其他主机控制".into())
+        }
+        Ok(Err(ClientError::Rejected(ControlReject::RoleLockedAsHost))) => {
+            VerifyOutcome::Rejected("对方正在作为主控端使用，暂不能作为被控端".into())
+        }
+        Ok(Err(ClientError::Rejected(ControlReject::ProtocolMismatch))) => {
+            VerifyOutcome::Rejected("协议版本不兼容".into())
+        }
+        Ok(Err(error)) => VerifyOutcome::Unreachable(error.to_string()),
+        Err(_) => VerifyOutcome::Unreachable("连接超时".into()),
+    }
+}
+
+fn verify_blocking(address: &str, password: &str) -> VerifyOutcome {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return VerifyOutcome::Unreachable("创建验证运行时失败".into());
+    };
+    runtime.block_on(verify_credentials_async(address, password))
+}
+
+fn verify_many_blocking(devices: Vec<VerifiedDeviceResult>) -> Vec<VerifiedDeviceResult> {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return devices
+            .into_iter()
+            .map(|mut result| {
+                result.outcome = VerifyOutcome::Unreachable("创建验证运行时失败".into());
+                result
+            })
+            .collect();
+    };
+    runtime.block_on(async move {
+        let futures = devices.into_iter().map(|result| async move {
+            let outcome = verify_credentials_async(&result.address, &result.password).await;
+            VerifiedDeviceResult { outcome, ..result }
+        });
+        join_all(futures).await
+    })
 }

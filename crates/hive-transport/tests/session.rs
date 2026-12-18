@@ -96,6 +96,31 @@ async fn accepted_session_delivers_ordered_input_and_releases_on_disconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_probe_does_not_reserve_a_lease_for_the_real_console() {
+    let sink = Arc::new(RecordingSink::new(SinkKind::Software));
+    let (address, server) = start_agent(sink).await;
+
+    let wrong = AgentClient::verify(address, "wrong").await.unwrap_err();
+    assert!(matches!(
+        wrong,
+        ClientError::Rejected(ControlReject::BadPassword)
+    ));
+
+    AgentClient::verify(address, "secret").await.unwrap();
+    // No sleep: the real console connects immediately after verification.
+    let client = tokio::time::timeout(
+        Duration::from_secs(2),
+        AgentClient::connect(address, "secret"),
+    )
+    .await
+    .expect("real connection timed out after verification")
+    .expect("verification must not leave a lease that rejects the console");
+
+    drop(client);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_password_is_rejected_before_a_lease_is_granted() {
     let sink = Arc::new(RecordingSink::new(SinkKind::Software));
     let (address, server) = start_agent(sink).await;

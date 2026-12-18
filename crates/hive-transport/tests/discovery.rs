@@ -7,6 +7,7 @@ use hive_protocol::discovery::{AdvertisedDisplay, DiscoveryReply, DISCOVERY_VERS
 use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_transport::discovery::{discover_once, serve_discovery, serve_discovery_with_status};
 use tokio::net::UdpSocket;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn discovery_request_gets_the_agent_announcement_from_a_loopback_responder() {
@@ -14,6 +15,7 @@ async fn discovery_request_gets_the_agent_announcement_from_a_loopback_responder
     let target = socket.local_addr().unwrap();
     let reply = DiscoveryReply {
         version: DISCOVERY_VERSION,
+        agent_id: Uuid::from_u128(0x1111),
         tcp_port: 47810,
         media_port: 47811,
         name: "LAB-PC-01".into(),
@@ -70,6 +72,7 @@ async fn discovery_reports_live_sink_status_changes() {
     let hardware_mode = Arc::new(AtomicBool::new(true));
     let reply = DiscoveryReply {
         version: DISCOVERY_VERSION,
+        agent_id: Uuid::from_u128(0x1111),
         tcp_port: 47810,
         media_port: 47811,
         name: "LAB-PC-02".into(),
@@ -133,6 +136,7 @@ async fn discovery_reaches_an_interface_broadcast_responder() {
     let port = socket.local_addr().unwrap().port();
     let reply = DiscoveryReply {
         version: DISCOVERY_VERSION,
+        agent_id: Uuid::from_u128(0x1111),
         tcp_port: 47810,
         media_port: 47811,
         name: "LAN-BROADCAST".into(),

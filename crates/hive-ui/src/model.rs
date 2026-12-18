@@ -5,7 +5,6 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Control,
-    Agent,
     Groups,
     Settings,
     About,

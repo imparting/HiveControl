@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::sink::{SinkKind, SinkSelection, SinkStatus};
 use crate::NO_UDP_MAGIC;
 
 pub const D_REQUEST: u8 = 0x30;
 pub const D_REPLY: u8 = 0x31;
-pub const DISCOVERY_VERSION: u16 = 2;
+pub const DISCOVERY_VERSION: u16 = 3;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 47812;
 const HEADER_LEN: usize = 8;
 
@@ -23,6 +24,9 @@ pub struct AdvertisedDisplay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryReply {
     pub version: u16,
+    /// Stable machine-derived Agent id. Hosts use this to keep workbench slots
+    /// attached when the controlled machine is renamed or changes IP.
+    pub agent_id: Uuid,
     pub tcp_port: u16,
     pub media_port: u16,
     pub name: String,
@@ -80,6 +84,7 @@ pub fn encode_reply(reply: &DiscoveryReply) -> Result<Vec<u8>, DiscoveryError> {
     bytes.extend_from_slice(&reply.tcp_port.to_le_bytes());
     bytes.extend_from_slice(&reply.media_port.to_le_bytes());
     push_str8(&mut bytes, &reply.name)?;
+    bytes.extend_from_slice(reply.agent_id.as_bytes());
     bytes.push(reply.displays.len() as u8);
     for display in &reply.displays {
         bytes.extend_from_slice(&display.id.to_le_bytes());
@@ -167,6 +172,8 @@ pub fn decode_reply(bytes: &[u8]) -> Result<DiscoveryReply, DiscoveryError> {
     let tcp_port = cursor.u16()?;
     let media_port = cursor.u16()?;
     let name = cursor.str8()?;
+    let agent_id = Uuid::from_slice(cursor.take(16)?)
+        .map_err(|_| DiscoveryError::InvalidData("invalid agent id"))?;
     let count = cursor.u8()?;
     let mut displays = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
@@ -194,6 +201,7 @@ pub fn decode_reply(bytes: &[u8]) -> Result<DiscoveryReply, DiscoveryError> {
     }
     Ok(DiscoveryReply {
         version,
+        agent_id,
         tcp_port,
         media_port,
         name,

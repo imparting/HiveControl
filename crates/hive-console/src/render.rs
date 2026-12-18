@@ -184,28 +184,44 @@ impl VideoSession {
 }
 
 /// Shared by the backend video draining loop and each tile's render thread.
+/// A single Agent session feeds one or more visual slots (duplicate-device
+/// mirroring), so each slot subscribes its own bounded decode queue.
 #[derive(Default)]
 pub struct VideoHub {
-    sessions: Mutex<HashMap<SessionId, Arc<VideoSession>>>,
+    sessions: Mutex<HashMap<SessionId, Vec<Arc<VideoSession>>>>,
 }
 
 impl VideoHub {
-    pub fn session(&self, session: SessionId) -> Arc<VideoSession> {
+    pub fn subscribe(&self, session: SessionId) -> Arc<VideoSession> {
+        let video = Arc::new(VideoSession::new());
         self.sessions
             .lock()
             .unwrap()
             .entry(session)
-            .or_insert_with(|| Arc::new(VideoSession::new()))
-            .clone()
+            .or_default()
+            .push(Arc::clone(&video));
+        video
+    }
+
+    fn subscribers(&self, session: SessionId) -> Vec<Arc<VideoSession>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&session)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn push(&self, session: SessionId, frame: AssembledFrame) {
-        self.session(session).push(frame);
+        for video in self.subscribers(session) {
+            video.push(frame.clone());
+        }
     }
 
     pub fn begin_stream_switch(&self, session: SessionId, width: u32, height: u32, fps: u32) {
-        self.session(session)
-            .begin_stream_switch(width, height, fps);
+        for video in self.subscribers(session) {
+            video.begin_stream_switch(width, height, fps);
+        }
     }
 
     pub fn apply_stream_switch(
@@ -216,21 +232,27 @@ impl VideoHub {
         fps: u32,
         first_frame_id: Option<u32>,
     ) {
-        self.session(session).apply_stream_switch(StreamConfig {
-            width,
-            height,
-            fps,
-            first_frame_id,
-        });
+        for video in self.subscribers(session) {
+            video.apply_stream_switch(StreamConfig {
+                width,
+                height,
+                fps,
+                first_frame_id,
+            });
+        }
     }
 
     pub fn cancel_stream_switch(&self, session: SessionId) {
-        self.session(session).cancel_stream_switch();
+        for video in self.subscribers(session) {
+            video.cancel_stream_switch();
+        }
     }
 
     pub fn close(&self, session: SessionId) {
-        if let Some(video) = self.sessions.lock().unwrap().remove(&session) {
-            video.close();
+        if let Some(videos) = self.sessions.lock().unwrap().remove(&session) {
+            for video in videos {
+                video.close();
+            }
         }
     }
 }

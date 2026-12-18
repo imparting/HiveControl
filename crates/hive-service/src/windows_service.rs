@@ -148,7 +148,7 @@ fn supervise() -> Result<()> {
         if config != last_config || worker_exited {
             worker = None;
             last_config = config.clone();
-            if config.enabled && config.password.len() >= 4 {
+            if config.enabled {
                 match spawn_worker(&config_path, &config) {
                     Ok(process) => {
                         worker = Some(Worker { process });

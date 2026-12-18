@@ -5,11 +5,23 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:47810";
 
+pub fn default_machine_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "HiveControl Agent".into())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentConfigFile {
     pub enabled: bool,
     pub listen: String,
     pub password: String,
+    /// Name advertised to Hosts; set on the controlled machine. Empty values
+    /// fall back to the Windows computer name when the config is read.
+    pub name: String,
 }
 
 impl Default for AgentConfigFile {
@@ -18,6 +30,7 @@ impl Default for AgentConfigFile {
             enabled: false,
             listen: DEFAULT_LISTEN.into(),
             password: String::new(),
+            name: default_machine_name(),
         }
     }
 }
@@ -40,14 +53,21 @@ pub fn validate_config(config: &AgentConfigFile) -> Result<()> {
     if config.listen.trim().is_empty() {
         anyhow::bail!("Agent listen address must not be empty");
     }
-    if config.enabled && config.password.len() < 4 {
-        anyhow::bail!("Agent connection password must contain at least 4 characters");
+    if config.name.len() > 200 {
+        anyhow::bail!("Agent display name must not exceed 200 bytes");
     }
+    // An empty password is valid and means the Agent accepts passwordless
+    // authenticated-in-name-only sessions from the trusted LAN.
     Ok(())
 }
 pub fn read_config_from(path: &Path) -> Result<AgentConfigFile> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    let mut config: AgentConfigFile =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    if config.name.trim().is_empty() {
+        config.name = default_machine_name();
+    }
+    Ok(config)
 }
 
 pub fn write_config(config: &AgentConfigFile) -> Result<()> {

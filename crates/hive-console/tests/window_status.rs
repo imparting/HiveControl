@@ -1,10 +1,12 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hive_console::backend::ConnectRequest;
 use hive_console::window;
 use hive_protocol::video::DisplayMode;
+use hive_protocol::AgentId;
 use hive_sinks::{RecordingSink, SinkKind};
+use hive_transport::client::AgentClient;
 use hive_transport::server::{serve_agent, AgentConfig, AgentVideoSource};
 use hive_video::EncodedVideoFrame;
 use tokio::net::TcpListener;
@@ -17,6 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, WM_CLOSE, WM_COMMAND, WS_EX_LAYERED,
     WS_EX_TRANSPARENT,
 };
+
+// Console window tests locate their window by class within this process, so
+// they must not run concurrently with one another.
+static WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct CloseGuard(HWND);
 
@@ -139,6 +145,7 @@ fn window_text(hwnd: HWND) -> String {
 
 #[test]
 fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
+    let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -177,6 +184,7 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
                 address: address.to_string(),
                 password: "secret".into(),
                 label: "PC-TEST".into(),
+                agent_id: None,
             }))
         })
         .unwrap();
@@ -355,4 +363,174 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         std::thread::sleep(Duration::from_millis(25));
     }
     console_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn console_connects_immediately_after_credential_verification() {
+    let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = listener.local_addr().unwrap();
+    let agent_uuid = Uuid::from_u128(0x1234);
+    let (video_tx, _) = tokio::sync::broadcast::channel(8);
+    let config = AgentConfig {
+        agent_id: agent_uuid,
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        display: DisplayMode {
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            primary: true,
+        },
+        video_source: Some(AgentVideoSource::new(video_tx)),
+        machine_role: None,
+        logger: None,
+    };
+    let server = runtime.spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+
+    // This is the exact UI flow: verify credentials, then open the console
+    // immediately with a fresh HostId.
+    runtime
+        .block_on(AgentClient::verify(address, "secret"))
+        .expect("credential probe failed");
+
+    let console_thread = std::thread::Builder::new()
+        .name("hive-console-after-verify-test".into())
+        .spawn(move || {
+            window::run(Some(ConnectRequest {
+                address: address.to_string(),
+                password: "secret".into(),
+                label: "PC-TEST".into(),
+                agent_id: Some(AgentId(agent_uuid)),
+            }))
+        })
+        .unwrap();
+
+    let main = wait_for_window(w!("HiveControlConsole"), Duration::from_secs(5))
+        .expect("console main window was not created");
+    {
+        let _close = CloseGuard(main);
+        let badge = wait_for_child(main, w!("HiveControlTileStatus"), Duration::from_secs(4))
+            .expect("tile status badge was not created");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let text = window_text(badge);
+            if text.contains("1920×1080")
+                && text.contains("H.264")
+                && !text.contains("等待连接")
+                && !text.contains("连接失败")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "console stayed black/waiting after credential verification: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while !console_thread.is_finished() {
+        assert!(
+            Instant::now() < close_deadline,
+            "console window did not close after verification test"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    console_thread.join().unwrap().unwrap();
+    server.abort();
+    runtime.shutdown_timeout(Duration::from_millis(100));
+}
+
+#[test]
+fn console_shows_connection_failure_instead_of_waiting_forever() {
+    let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x5678),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        display: DisplayMode {
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            primary: true,
+        },
+        video_source: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = runtime.spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    let _holder = runtime
+        .block_on(AgentClient::connect(address, "secret"))
+        .expect("holder connection failed");
+
+    let console_thread = std::thread::Builder::new()
+        .name("hive-console-occupied-test".into())
+        .spawn(move || {
+            window::run(Some(ConnectRequest {
+                address: address.to_string(),
+                password: "secret".into(),
+                label: "PC-TEST".into(),
+                agent_id: None,
+            }))
+        })
+        .unwrap();
+
+    let main = wait_for_window(w!("HiveControlConsole"), Duration::from_secs(5))
+        .expect("console main window was not created");
+    {
+        let _close = CloseGuard(main);
+        let badge = wait_for_child(main, w!("HiveControlTileStatus"), Duration::from_secs(4))
+            .expect("tile status badge was not created");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let text = window_text(badge);
+            if text.contains("连接失败") || text.contains("占用") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "console kept waiting instead of showing the connection failure: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while !console_thread.is_finished() {
+        assert!(
+            Instant::now() < close_deadline,
+            "console window did not close after occupied test"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    console_thread.join().unwrap().unwrap();
+    drop(_holder);
+    server.abort();
+    runtime.shutdown_timeout(Duration::from_millis(100));
 }
