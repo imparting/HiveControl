@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::mem::size_of;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use hive_protocol::input::{InputEvent, MouseButton};
 use windows::Win32::Foundation::RECT;
@@ -42,21 +44,146 @@ struct State {
     buttons: u8,
 }
 
-pub struct WindowsSoftwareSink {
+/// Fixed cadence for applying coalesced pointer motion: 125 Hz. Matches the
+/// controller pump so steady motion is applied immediately on arrival while
+/// bursts collapse to the newest position instead of replaying stale samples
+/// from the UDP receive buffer.
+const MOTION_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Coalesced pointer motion waiting for the worker thread. Absolute positions
+/// supersede everything before them; relative deltas after an absolute move
+/// are accumulated.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PendingMotion {
+    absolute: Option<(u16, u16)>,
+    relative: (i32, i32),
+}
+
+impl PendingMotion {
+    fn push(&mut self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::MouseAbsolute { x, y } => {
+                self.absolute = Some((*x, *y));
+                self.relative = (0, 0);
+                true
+            }
+            InputEvent::MouseRelative { dx, dy } => {
+                self.relative.0 = self.relative.0.saturating_add(i32::from(*dx));
+                self.relative.1 = self.relative.1.saturating_add(i32::from(*dy));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn has_motion(&self) -> bool {
+        self.absolute.is_some() || self.relative != (0, 0)
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+struct SoftwareSinkInner {
     rect: Mutex<ScreenRect>,
     state: Mutex<State>,
+    motion: Mutex<PendingMotion>,
+    motion_wake: Condvar,
+    stop: AtomicBool,
+}
+
+pub struct WindowsSoftwareSink {
+    inner: Arc<SoftwareSinkInner>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WindowsSoftwareSink {
     pub fn new(rect: RECT) -> Self {
-        Self {
+        let inner = Arc::new(SoftwareSinkInner {
             rect: Mutex::new(ScreenRect::from_rect(rect)),
             state: Mutex::new(State::default()),
-        }
+            motion: Mutex::new(PendingMotion::default()),
+            motion_wake: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let worker_inner = Arc::clone(&inner);
+        let worker = std::thread::Builder::new()
+            .name("hive-software-motion".into())
+            .spawn(move || run_motion_worker(worker_inner))
+            .ok();
+        Self { inner, worker }
     }
 
     pub fn set_rect(&self, rect: RECT) {
-        *self.rect.lock().unwrap() = ScreenRect::from_rect(rect);
+        *self.inner.rect.lock().unwrap() = ScreenRect::from_rect(rect);
+    }
+}
+
+fn run_motion_worker(inner: Arc<SoftwareSinkInner>) {
+    let mut next_send = Instant::now();
+    loop {
+        {
+            let mut motion = inner.motion.lock().unwrap();
+            loop {
+                if inner.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if motion.has_motion() {
+                    let now = Instant::now();
+                    if now >= next_send {
+                        break;
+                    }
+                    let wait = next_send.saturating_duration_since(now);
+                    motion = inner.motion_wake.wait_timeout(motion, wait).unwrap().0;
+                } else {
+                    motion = inner
+                        .motion_wake
+                        .wait_timeout(motion, Duration::from_millis(50))
+                        .unwrap()
+                        .0;
+                }
+            }
+        }
+        // Take the pending motion while holding the state lock so keys and
+        // buttons cannot overtake a pointer sample that was queued earlier.
+        let Ok(mut state) = inner.state.lock() else {
+            continue;
+        };
+        let pending = inner.motion.lock().unwrap().take();
+        if !pending.has_motion() {
+            continue;
+        }
+        next_send = Instant::now() + MOTION_INTERVAL;
+        if inner.apply_motion(pending).is_err() {
+            let _ = inner.release_locked(&mut state);
+        }
+    }
+}
+
+impl SoftwareSinkInner {
+    fn apply_motion(&self, pending: PendingMotion) -> Result<(), SinkError> {
+        if let Some((x, y)) = pending.absolute {
+            let point = stream_point(*self.rect.lock().unwrap(), x, y);
+            send_inputs(&[absolute_move(point)])?;
+        }
+        let (mut dx, mut dy) = pending.relative;
+        if dx != 0 || dy != 0 {
+            let mut inputs = Vec::new();
+            while dx != 0 || dy != 0 {
+                let sx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                let sy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+                dx -= sx;
+                dy -= sy;
+                inputs.push(mouse(sx, sy, 0, MOUSEEVENTF_MOVE));
+            }
+            send_inputs(&inputs)?;
+        }
+        Ok(())
     }
 
     fn apply_locked(&self, state: &mut State, event: &InputEvent) -> Result<(), SinkError> {
@@ -122,6 +249,7 @@ impl WindowsSoftwareSink {
     }
 
     fn release_locked(&self, state: &mut State) -> Result<(), SinkError> {
+        self.motion.lock().unwrap().clear();
         let mut inputs = Vec::new();
         for scancode in state.keys.drain() {
             inputs.push(key_input(scancode, false));
@@ -156,9 +284,23 @@ impl InputSink for WindowsSoftwareSink {
             self.release_all()?;
             return Ok(ApplyOutcome::Delivered);
         }
+        {
+            let mut motion = self.inner.motion.lock().unwrap();
+            if motion.push(event) {
+                self.inner.motion_wake.notify_one();
+                return Ok(ApplyOutcome::Delivered);
+            }
+        }
+        // Keys, buttons and wheel are applied immediately after flushing any
+        // queued pointer sample so input ordering stays deterministic.
         let result = {
-            let mut state = self.state.lock().unwrap();
-            self.apply_locked(&mut state, event)
+            let mut state = self.inner.state.lock().unwrap();
+            let pending = self.inner.motion.lock().unwrap().take();
+            self.inner.motion_wake.notify_one();
+            match self.inner.apply_motion(pending) {
+                Ok(()) => self.inner.apply_locked(&mut state, event),
+                Err(error) => Err(error),
+            }
         };
         if result.is_err() {
             let _ = self.release_all();
@@ -167,15 +309,20 @@ impl InputSink for WindowsSoftwareSink {
     }
 
     fn release_all(&self) -> Result<(), SinkError> {
-        let mut state = self.state.lock().unwrap();
-        self.release_locked(&mut state)
+        let mut state = self.inner.state.lock().unwrap();
+        self.inner.release_locked(&mut state)
     }
 }
 
 impl Drop for WindowsSoftwareSink {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock() {
-            let _ = self.release_locked(&mut state);
+        self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.motion_wake.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Ok(mut state) = self.inner.state.lock() {
+            let _ = self.inner.release_locked(&mut state);
         }
     }
 }
@@ -318,6 +465,27 @@ fn mouse_button_flags(button: MouseButton, down: bool) -> (MOUSE_EVENT_FLAGS, i3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_motion_coalesces_to_the_newest_pointer_state() {
+        let mut pending = PendingMotion::default();
+        assert!(pending.push(&InputEvent::MouseRelative { dx: 5, dy: -3 }));
+        assert!(pending.push(&InputEvent::MouseAbsolute { x: 100, y: 200 }));
+        assert_eq!(pending.absolute, Some((100, 200)));
+        assert_eq!(pending.relative, (0, 0));
+        assert!(pending.push(&InputEvent::MouseRelative { dx: 2, dy: 4 }));
+        assert!(pending.push(&InputEvent::MouseRelative { dx: -1, dy: 1 }));
+        assert_eq!(pending.relative, (1, 5));
+        let taken = pending.take();
+        assert_eq!(taken.absolute, Some((100, 200)));
+        assert_eq!(taken.relative, (1, 5));
+        assert!(!pending.has_motion());
+        assert!(!pending.push(&InputEvent::Key {
+            scancode: 0x1e,
+            down: true,
+            repeat: false,
+        }));
+    }
 
     #[test]
     fn normalized_stream_coordinates_map_inside_the_selected_display() {

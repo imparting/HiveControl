@@ -12,8 +12,8 @@ use uuid::Uuid;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
-    WM_CLOSE, WM_COMMAND,
+    FindWindowExW, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    PostMessageW, GW_CHILD, GW_HWNDNEXT, WM_CLOSE, WM_COMMAND,
 };
 
 struct CloseGuard(HWND);
@@ -71,6 +71,19 @@ fn wait_for_child(parent: HWND, class: PCWSTR, timeout: Duration) -> Option<HWND
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn sibling_z_index(parent: HWND, target: HWND) -> Option<usize> {
+    let mut child = unsafe { GetWindow(parent, GW_CHILD) }.ok()?;
+    let mut index = 0usize;
+    while !child.0.is_null() {
+        if child == target {
+            return Some(index);
+        }
+        index += 1;
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) }.ok()?;
+    }
+    None
 }
 
 fn unix_time_us() -> u64 {
@@ -158,6 +171,13 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    let badge_index = sibling_z_index(main, badge).expect("status badge is not a child");
+    let tile_index = sibling_z_index(main, tile).expect("video tile is not a child");
+    assert!(
+        badge_index < tile_index,
+        "tile status badge must stay above the video tile (badge={badge_index}, tile={tile_index})"
+    );
+
     for index in 0..24u8 {
         let _ = video_tx.send(EncodedVideoFrame {
             key: true,
@@ -169,7 +189,12 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
     let metric_deadline = Instant::now() + Duration::from_secs(4);
     loop {
         let text = window_text(badge);
-        if text.contains("FPS") && text.contains("kbps") && text.contains(" ms") {
+        if text.contains("1920×1080")
+            && text.contains("H.264")
+            && text.contains(" fps")
+            && text.contains(" ms")
+            && text.contains("Mbit/s")
+        {
             break;
         }
         assert!(
@@ -178,6 +203,13 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    let badge_index = sibling_z_index(main, badge).expect("status badge is not a child");
+    let tile_index = sibling_z_index(main, tile).expect("video tile is not a child");
+    assert!(
+        badge_index < tile_index,
+        "tile status badge must remain above the video tile after refreshes (badge={badge_index}, tile={tile_index})"
+    );
 
     unsafe {
         let _ = PostMessageW(main, WM_COMMAND, WPARAM(7002), LPARAM(0));

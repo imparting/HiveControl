@@ -6,7 +6,7 @@ use hive_protocol::{AgentId, SessionId};
 use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
 use hive_transport::client::ClientError;
-use hive_transport::host::{HostPool, PoolError};
+use hive_transport::host::{HostPool, MouseRoute, PoolError};
 
 use crate::render::VideoHub;
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,7 @@ pub struct BackendHandle {
     pub commands: CommandSender,
     pub events: EventReceiver,
     pub video: std::sync::Arc<VideoHub>,
+    pub mouse_route: MouseRoute,
     pub thread: std::thread::JoinHandle<()>,
 }
 
@@ -118,6 +119,8 @@ pub fn spawn_backend(notify: impl Fn() + Send + Sync + 'static) -> BackendHandle
     let notify = std::sync::Arc::new(notify);
     let video = std::sync::Arc::new(VideoHub::default());
     let backend_video = std::sync::Arc::clone(&video);
+    let mouse_route = MouseRoute::new();
+    let backend_mouse = mouse_route.clone();
     let thread = std::thread::Builder::new()
         .name("hive-host-backend".into())
         .spawn(move || {
@@ -134,13 +137,20 @@ pub fn spawn_backend(notify: impl Fn() + Send + Sync + 'static) -> BackendHandle
                     return;
                 }
             };
-            runtime.block_on(run_backend(command_rx, event_tx, notify, backend_video));
+            runtime.block_on(run_backend(
+                command_rx,
+                event_tx,
+                notify,
+                backend_video,
+                backend_mouse,
+            ));
         })
         .expect("spawn HiveControl backend thread");
     BackendHandle {
         commands,
         events,
         video,
+        mouse_route,
         thread,
     }
 }
@@ -177,12 +187,14 @@ async fn run_backend(
     events: mpsc::UnboundedSender<ConsoleEvent>,
     notify: std::sync::Arc<dyn Fn() + Send + Sync>,
     video: std::sync::Arc<VideoHub>,
+    mouse_route: MouseRoute,
 ) {
     let sink_video = std::sync::Arc::clone(&video);
     let mut pool = HostPool::new()
         .with_machine_role(std::sync::Arc::new(
             hive_service::role::WindowsMachineRoleLock::new(),
         ))
+        .with_mouse_route(mouse_route)
         .with_video_sink(std::sync::Arc::new(move |session, frame| {
             sink_video.push(session, frame);
         }));
@@ -197,6 +209,7 @@ async fn run_backend(
 
     loop {
         tokio::select! {
+            biased;
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 if matches!(command, ConsoleCommand::Shutdown) {
@@ -226,39 +239,41 @@ async fn run_backend(
                 for (session, frame) in pool.drain_video() {
                     video.push(session, frame);
                 }
-                for session in pool.drain_keyframe_requests() {
-                    let _ = pool.request_keyframe(session).await;
-                }
-                if last_clipboard_poll.elapsed() >= std::time::Duration::from_millis(200) {
-                    last_clipboard_poll = std::time::Instant::now();
-                    sync_clipboard(&mut pool, &mut clipboard).await;
-                }
-                if last_sink_poll.elapsed() >= std::time::Duration::from_secs(2) {
-                    last_sink_poll = std::time::Instant::now();
-                    for session in pool.session_ids() {
-                        match pool.sink_status(session).await {
-                            Ok(status) => send_event(
-                                &events,
-                                &notify,
-                                ConsoleEvent::SinkStatus { session, status },
-                            ),
-                            Err(error) if session_failure_disconnects(&error) => {
-                                video.close(session);
-                                let _ = pool.disconnect(session).await;
-                                send_event(
+                if commands.is_empty() {
+                    for session in pool.drain_keyframe_requests() {
+                        let _ = pool.request_keyframe(session).await;
+                    }
+                    if last_clipboard_poll.elapsed() >= std::time::Duration::from_millis(200) {
+                        last_clipboard_poll = std::time::Instant::now();
+                        sync_clipboard(&mut pool, &mut clipboard).await;
+                    }
+                    if last_sink_poll.elapsed() >= std::time::Duration::from_secs(2) {
+                        last_sink_poll = std::time::Instant::now();
+                        for session in pool.session_ids() {
+                            match pool.sink_status(session).await {
+                                Ok(status) => send_event(
                                     &events,
                                     &notify,
-                                    ConsoleEvent::SessionDisconnected(session),
-                                );
-                                emit_policy(&pool, &events, &notify);
-                                emit_groups(&pool, &events, &notify);
-                                send_event(
-                                    &events,
-                                    &notify,
-                                    ConsoleEvent::Error(format!("连接已断开：{error}")),
-                                );
+                                    ConsoleEvent::SinkStatus { session, status },
+                                ),
+                                Err(error) if session_failure_disconnects(&error) => {
+                                    video.close(session);
+                                    let _ = pool.disconnect(session).await;
+                                    send_event(
+                                        &events,
+                                        &notify,
+                                        ConsoleEvent::SessionDisconnected(session),
+                                    );
+                                    emit_policy(&pool, &events, &notify);
+                                    emit_groups(&pool, &events, &notify);
+                                    send_event(
+                                        &events,
+                                        &notify,
+                                        ConsoleEvent::Error(format!("连接已断开：{error}")),
+                                    );
+                                }
+                                Err(_) => {}
                             }
-                            Err(_) => {}
                         }
                     }
                 }

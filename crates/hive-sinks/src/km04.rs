@@ -427,7 +427,7 @@ impl<B: Km04Backend + 'static> Km04Sink<B> {
             .name("km04-motion".into())
             .spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    std::thread::sleep(std::time::Duration::from_millis(8));
                     let mut state = thread_state.lock().unwrap();
                     if !state.faulted {
                         if let Err(error) = state.flush_motion(&thread_errors) {

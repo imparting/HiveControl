@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hive_protocol::video::{DisplayMode, VideoProfile};
 use hive_protocol::AgentId;
@@ -9,7 +10,7 @@ use hive_session::gate::InputMode;
 use hive_session::lease::{MachineRoleError, MachineRoleLock, RoleGuard};
 use hive_session::policy::{Layout, TargetSelector};
 use hive_sinks::{RecordingSink, SinkKind};
-use hive_transport::host::HostPool;
+use hive_transport::host::{HostPool, MouseRoute};
 use hive_transport::server::{serve_agent, AgentConfig};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -169,6 +170,112 @@ async fn pool_routes_input_by_policy_and_releases_before_retargeting() {
     a1.task.abort();
     a2.task.abort();
     a3.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mouse_route_streams_motion_only_while_input_is_armed() {
+    use hive_protocol::input::InputEvent;
+
+    let a1 = agent(1, display(1920, 1080)).await;
+    let a2 = agent(2, display(1920, 1080)).await;
+    let route = MouseRoute::new();
+    let mut pool = HostPool::new().with_mouse_route(route.clone());
+    pool.connect("1".into(), a1.address, "secret")
+        .await
+        .unwrap();
+    let s2 = pool
+        .connect("2".into(), a2.address, "secret")
+        .await
+        .unwrap();
+
+    let motion = InputEvent::MouseAbsolute {
+        x: 0x4000,
+        y: 0x3000,
+    };
+    assert!(
+        !route.send(&motion),
+        "paused input must keep the direct mouse fast path closed"
+    );
+
+    pool.set_mode(InputMode::FocusSingle, TargetSelector::AllConnected)
+        .await
+        .unwrap();
+    assert!(
+        route.send(&motion),
+        "armed input must open the direct mouse fast path"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if a1.sink.snapshot().applied.contains(&motion) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "direct motion never arrived");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!a2.sink.snapshot().applied.contains(&motion));
+
+    // A fast burst must coalesce to the newest position instead of replaying
+    // hundreds of intermediate samples late on the Agent.
+    let mut latest = motion.clone();
+    for step in 0..200u16 {
+        latest = InputEvent::MouseAbsolute {
+            x: step.wrapping_mul(257),
+            y: step.wrapping_mul(131),
+        };
+        assert!(route.send(&latest));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if a1.sink.snapshot().applied.contains(&latest) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "latest coalesced motion never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let burst_count = a1
+        .sink
+        .snapshot()
+        .applied
+        .iter()
+        .filter(|event| matches!(event, InputEvent::MouseAbsolute { .. }))
+        .count();
+    assert!(
+        burst_count < 50,
+        "rapid motion was replayed instead of coalesced: {burst_count} absolute events arrived"
+    );
+
+    let retargeted = InputEvent::MouseAbsolute {
+        x: 0x2000,
+        y: 0x1000,
+    };
+    pool.focus(s2).await.unwrap();
+    assert!(
+        route.send(&retargeted),
+        "focus switch must retarget the direct mouse fast path"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if a2.sink.snapshot().applied.contains(&retargeted) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "retargeted motion never arrived");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!a1.sink.snapshot().applied.contains(&retargeted));
+
+    pool.set_mode(InputMode::Paused, TargetSelector::AllConnected)
+        .await
+        .unwrap();
+    assert!(
+        !route.send(&retargeted),
+        "pausing must close the direct mouse fast path"
+    );
+
+    a1.task.abort();
+    a2.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -28,6 +28,8 @@ const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Default)]
 pub struct VideoMetrics {
+    /// True once at least one one-second measurement window was published.
+    pub measured: bool,
     pub fps: u32,
     pub kbps: u32,
     pub latency_ms: Option<u64>,
@@ -318,6 +320,7 @@ impl StatsAccum {
         }
         let seconds = elapsed.as_secs_f64();
         let mut current = metrics.lock().unwrap();
+        current.measured = true;
         current.fps = (f64::from(self.frames) / seconds)
             .round()
             .clamp(0.0, f64::from(u32::MAX)) as u32;

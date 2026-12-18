@@ -43,6 +43,53 @@ pub enum ClientError {
     VideoClosed,
 }
 
+/// Direct, non-blocking UDP sender for mouse motion. uulan sends mouse
+/// positions over UDP from the viewer's UI thread instead of waiting for the
+/// control/backend loop; newest motion wins and buttons/keys stay reliable.
+#[derive(Clone, Debug)]
+pub struct MouseSender {
+    inner: Arc<MouseSenderInner>,
+}
+
+#[derive(Debug)]
+struct MouseSenderInner {
+    socket: std::net::UdpSocket,
+    token: u32,
+    sequence: AtomicU32,
+}
+
+impl MouseSender {
+    fn new(socket: std::net::UdpSocket, token: u32) -> Self {
+        Self {
+            inner: Arc::new(MouseSenderInner {
+                socket,
+                token,
+                sequence: AtomicU32::new(1),
+            }),
+        }
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn send(&self, event: &InputEvent) {
+        let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed).max(1);
+        let Ok((kind, payload)) = encode_udp_event(event, sequence) else {
+            return;
+        };
+        let Ok(datagram) = encode_datagram(&Datagram {
+            flags: 0,
+            token: self.inner.token,
+            kind,
+            payload,
+        }) else {
+            return;
+        };
+        let _ = self.inner.socket.send(&datagram);
+    }
+}
+
 #[derive(Debug)]
 pub struct AgentClient {
     stream: TcpStream,
@@ -56,6 +103,7 @@ pub struct AgentClient {
     udp_sequence: u32,
     sync_waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
     keyframe_requested: Arc<AtomicBool>,
+    mouse_sender: MouseSender,
     video_rx: mpsc::UnboundedReceiver<AssembledFrame>,
     udp_task: JoinHandle<()>,
 }
@@ -207,6 +255,10 @@ impl AgentClient {
         };
         let udp = Arc::new(UdpSocket::bind(bind_addr).await?);
         udp.connect(SocketAddr::new(peer.ip(), udp_port)).await?;
+        let mouse_socket = std::net::UdpSocket::bind(bind_addr)?;
+        mouse_socket.connect(SocketAddr::new(peer.ip(), udp_port))?;
+        mouse_socket.set_nonblocking(true)?;
+        let mouse_sender = MouseSender::new(mouse_socket, udp_token);
         let (video_tx, video_rx) = mpsc::unbounded_channel();
         let frame_sink: FrameSink = match sink {
             Some(sink) => sink,
@@ -238,6 +290,7 @@ impl AgentClient {
             udp_sequence: 1,
             sync_waiters,
             keyframe_requested,
+            mouse_sender,
             video_rx,
             udp_task,
         })
@@ -257,18 +310,14 @@ impl AgentClient {
         self.lease_epoch
     }
 
+    pub fn mouse_sender(&self) -> MouseSender {
+        self.mouse_sender.clone()
+    }
+
     pub async fn send_input(&mut self, event: &InputEvent) -> Result<(), ClientError> {
         match event {
             InputEvent::MouseAbsolute { .. } | InputEvent::MouseRelative { .. } => {
-                let sequence = self.next_udp_sequence();
-                let (kind, payload) = encode_udp_event(event, sequence)?;
-                let datagram = encode_datagram(&Datagram {
-                    flags: 0,
-                    token: self.udp_token,
-                    kind,
-                    payload,
-                })?;
-                self.udp.send(&datagram).await?;
+                self.mouse_sender.send(event);
             }
             _ => {
                 let frame = encode_tcp_event(event)?;

@@ -11,6 +11,7 @@ use hive_protocol::SessionId;
 use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
 use hive_transport::client::normalize_agent_address;
+use hive_transport::host::MouseRoute;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -100,6 +101,7 @@ pub struct ConsoleState {
     backend_events: EventReceiver,
     backend_thread: Option<std::thread::JoinHandle<()>>,
     video: Arc<VideoHub>,
+    mouse_route: MouseRoute,
     input: HostInputCapture,
     primary_rect: CaptureRect,
     tiles: BTreeMap<SessionId, Tile>,
@@ -122,7 +124,6 @@ pub struct ConsoleState {
     relative_mouse: bool,
     mouse_buttons: u8,
     captured_tile: Option<HWND>,
-    pending_mouse: Option<InputEvent>,
     last_pointer: Option<(SessionId, u16, u16)>,
 }
 
@@ -163,6 +164,7 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         );
     });
 
+    let mouse_route = backend.mouse_route.clone();
     let display = hive_media::displays::all()
         .into_iter()
         .find(|display| display.main)
@@ -174,8 +176,15 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         display.rect.right,
         display.rect.bottom,
     );
-    let input = HostInputCapture::start(primary_rect, CaptureMode::Mirror)
-        .context("install Host keyboard and mouse capture")?;
+    let hook_mouse_route = mouse_route.clone();
+    let input = HostInputCapture::start_with_mouse_sink(
+        primary_rect,
+        CaptureMode::Mirror,
+        Arc::new(move |event| {
+            let _ = hook_mouse_route.send(&event);
+        }),
+    )
+    .context("install Host keyboard and mouse capture")?;
 
     let state = Box::new(ConsoleState {
         hwnd,
@@ -183,6 +192,7 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         backend_events: backend.events,
         backend_thread: Some(backend.thread),
         video: backend.video,
+        mouse_route,
         input,
         primary_rect,
         tiles: BTreeMap::new(),
@@ -205,7 +215,6 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         relative_mouse: false,
         mouse_buttons: 0,
         captured_tile: None,
-        pending_mouse: None,
         last_pointer: None,
     });
     unsafe {
@@ -641,6 +650,9 @@ impl ConsoleState {
             Ok(worker) => {
                 if let Some(tile) = self.tiles.get_mut(&session) {
                     tile.renderer = Some(worker);
+                    // The tile's new swapchain can sit at the top of the
+                    // sibling Z-order; put the metrics bar back above it.
+                    raise_child(tile.status_hwnd);
                 }
             }
             Err(error) => {
@@ -655,14 +667,11 @@ impl ConsoleState {
             return;
         };
         let metrics = tile.metrics.lock().unwrap().clone();
-        let text = tile_status_text(
-            &tile.info.label,
-            self.sink_status.get(&session),
-            Some(&metrics),
-        );
+        let text = tile_status_text(&tile.info, self.sink_status.get(&session), Some(&metrics));
         unsafe {
             let _ = SetWindowTextW(tile.status_hwnd, &HSTRING::from(text));
         }
+        raise_child(tile.status_hwnd);
     }
 
     fn refresh_all_tile_stats(&mut self) {
@@ -717,7 +726,8 @@ impl ConsoleState {
                 }
                 if show {
                     move_child(tile.hwnd, 0, 0, width, height);
-                    move_child(tile.status_hwnd, 0, 0, width.min(460), 24);
+                    move_child(tile.status_hwnd, 0, 0, width, 24);
+                    raise_child(tile.status_hwnd);
                 }
             }
             self.resize_visible_decoders();
@@ -747,13 +757,8 @@ impl ConsoleState {
                 let column = position as i32 % columns;
                 let row = position as i32 / columns;
                 move_child(tile.hwnd, column * cell_w, row * cell_h, cell_w, cell_h);
-                move_child(
-                    tile.status_hwnd,
-                    column * cell_w,
-                    row * cell_h,
-                    cell_w.min(460),
-                    24,
-                );
+                move_child(tile.status_hwnd, column * cell_w, row * cell_h, cell_w, 24);
+                raise_child(tile.status_hwnd);
             }
         }
         self.resize_visible_decoders();
@@ -794,6 +799,7 @@ impl ConsoleState {
 
     fn dispatch_input(&mut self, event: InputEvent) {
         if self.should_forward_input() {
+            self.mouse_route.flush();
             let _ = self.backend.send(ConsoleCommand::DispatchInput(event));
         }
     }
@@ -805,30 +811,10 @@ impl ConsoleState {
     }
 
     fn queue_motion(&mut self, motion: InputEvent) {
-        let previous = self.pending_mouse.take();
-        self.pending_mouse = match (previous, motion) {
-            (Some(InputEvent::MouseAbsolute { .. }), next @ InputEvent::MouseAbsolute { .. }) => {
-                Some(next)
-            }
-            (
-                Some(InputEvent::MouseRelative { dx, dy }),
-                InputEvent::MouseRelative { dx: nx, dy: ny },
-            ) => Some(InputEvent::MouseRelative {
-                dx: dx.saturating_add(nx),
-                dy: dy.saturating_add(ny),
-            }),
-            (Some(previous), next) => {
-                self.dispatch_input(previous);
-                Some(next)
-            }
-            (None, next) => Some(next),
-        };
-    }
-
-    fn flush_queued_motion(&mut self) {
-        if let Some(event) = self.pending_mouse.take() {
-            self.dispatch_input(event);
-        }
+        // uulan sends motion directly over UDP from the input thread; use the
+        // same newest-wins fast path instead of waiting for the UI timer and
+        // the backend control loop.
+        let _ = self.mouse_route.send(&motion);
     }
 
     fn mouse_area_rect(&self) -> RECT {
@@ -901,7 +887,6 @@ impl ConsoleState {
             }
         }
         if had_buttons {
-            self.flush_queued_motion();
             let _ = self.backend.send(ConsoleCommand::ReleaseAll);
         }
     }
@@ -1053,7 +1038,6 @@ impl ConsoleState {
                         }
                     }
                 }
-                self.flush_queued_motion();
                 let event = if self.relative_mouse {
                     InputEvent::MouseButton {
                         button,
@@ -1079,7 +1063,6 @@ impl ConsoleState {
                 if !is_target {
                     return;
                 }
-                self.flush_queued_motion();
                 self.dispatch_input(InputEvent::Scroll {
                     dx: 0,
                     dy: ((wparam.0 >> 16) & 0xffff) as u16 as i16,
@@ -1089,7 +1072,6 @@ impl ConsoleState {
                 if !is_target {
                     return;
                 }
-                self.flush_queued_motion();
                 self.dispatch_input(InputEvent::Scroll {
                     dx: ((wparam.0 >> 16) & 0xffff) as u16 as i16,
                     dy: 0,
@@ -1106,7 +1088,6 @@ impl ConsoleState {
     }
 
     fn drain_input(&mut self) {
-        self.flush_queued_motion();
         let mut pending_motion: Option<InputEvent> = None;
         while let Ok(event) = self.input.events.try_recv() {
             let event = match event {
@@ -1890,34 +1871,46 @@ unsafe extern "system" fn connect_dialog_wndproc(
     }
 }
 fn tile_status_text(
-    label: &str,
+    info: &SessionInfo,
     status: Option<&SinkStatus>,
     stats: Option<&VideoMetrics>,
 ) -> String {
-    let Some(status) = status else {
-        return label.to_owned();
+    // Stream metrics first so they stay readable even when a narrow tile
+    // ellipsizes the trailing Sink summary. `--` means no one-second
+    // measurement window has been published yet.
+    let measured = stats.is_some_and(|stats| stats.measured);
+    let fps = match stats {
+        Some(stats) if measured => stats.fps,
+        _ => info.fps,
     };
-    let sink = match status.active {
-        Some(hive_protocol::sink::SinkKind::Software) => "软件重放",
-        Some(hive_protocol::sink::SinkKind::Km04) => "KM04 硬件",
-        None => "未检测到 KM04",
+    let latency = match stats.and_then(|stats| stats.latency_ms) {
+        Some(ms) if measured => format!("{ms} ms"),
+        _ => "-- ms".to_owned(),
     };
-    let mut text = format!("{label} · {sink}");
-    if status.fallback_active {
-        text.push_str(" · 软件回退");
-    }
-    if status.faulted {
-        text.push_str(" · 故障锁定");
-    }
-    if status.error_count > 0 {
-        text.push_str(&format!(" · 可能被拦截/错误计数 {}", status.error_count));
-    }
-    if let Some(stats) = stats {
-        if stats.fps > 0 || stats.kbps > 0 {
-            text.push_str(&format!(" · {} FPS · {} kbps", stats.fps, stats.kbps));
+    let bitrate = match stats {
+        Some(stats) if measured => format!("{:.1} Mbit/s", f64::from(stats.kbps) / 1000.0),
+        _ => "-- Mbit/s".to_owned(),
+    };
+    let mut text = format!(
+        "{} · {}×{} · H.264 · {fps} fps · {latency} · {bitrate}",
+        info.label, info.width, info.height
+    );
+    if let Some(status) = status {
+        let sink = match status.active {
+            Some(hive_protocol::sink::SinkKind::Software) => "软件重放",
+            Some(hive_protocol::sink::SinkKind::Km04) => "KM04 硬件",
+            None => "未检测到 KM04",
+        };
+        text.push_str(" · ");
+        text.push_str(sink);
+        if status.fallback_active {
+            text.push_str(" · 软件回退");
         }
-        if let Some(latency_ms) = stats.latency_ms {
-            text.push_str(&format!(" · {latency_ms} ms"));
+        if status.faulted {
+            text.push_str(" · 故障锁定");
+        }
+        if status.error_count > 0 {
+            text.push_str(&format!(" · 错误 {}", status.error_count));
         }
     }
     text
@@ -2006,6 +1999,23 @@ fn move_child(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
     }
 }
 
+/// Keeps the metrics overlay above its video tile. Creating or presenting a
+/// D3D11 swapchain can leave the video child above an ordinary GDI sibling,
+/// which made the bar visible only until the first video frame arrived.
+fn raise_child(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn resize_decoder(tile: &mut Tile) {
     if let Some(renderer) = &tile.renderer {
         renderer.resize(client_size(tile.hwnd));
@@ -2067,9 +2077,61 @@ fn mode_name(mode: InputMode) -> &'static str {
 mod status_badge_tests {
     use super::*;
     use hive_protocol::sink::SinkKind;
+    use hive_protocol::AgentId;
+
+    fn session_info(label: &str, width: u32, height: u32, fps: u32) -> SessionInfo {
+        SessionInfo {
+            session: SessionId::new(),
+            agent: AgentId::new(),
+            label: label.to_owned(),
+            width,
+            height,
+            fps,
+            max_kbps: 3_000,
+        }
+    }
+
+    #[test]
+    fn tile_status_badge_shows_stream_metrics_before_sink_details() {
+        let info = session_info("PC-01", 1774, 996, 30);
+        let pending = tile_status_text(&info, None, None);
+        assert!(pending.starts_with("PC-01"));
+        assert!(pending.contains("1774×996"));
+        assert!(pending.contains("H.264"));
+        assert!(pending.contains("30 fps"));
+        assert!(pending.contains("-- ms"));
+        assert!(pending.contains("-- Mbit/s"));
+
+        let stats = VideoMetrics {
+            measured: true,
+            fps: 30,
+            kbps: 2_300,
+            latency_ms: Some(50),
+            ..Default::default()
+        };
+        let text = tile_status_text(&info, None, Some(&stats));
+        assert!(text.contains("1774×996"));
+        assert!(text.contains("H.264"));
+        assert!(text.contains("30 fps"));
+        assert!(text.contains("50 ms"));
+        assert!(text.contains("2.3 Mbit/s"));
+
+        let no_latency = VideoMetrics {
+            measured: true,
+            fps: 24,
+            kbps: 900,
+            latency_ms: None,
+            ..Default::default()
+        };
+        let text = tile_status_text(&info, None, Some(&no_latency));
+        assert!(text.contains("24 fps"));
+        assert!(text.contains("-- ms"));
+        assert!(text.contains("0.9 Mbit/s"));
+    }
 
     #[test]
     fn tile_status_badge_reports_errors_fallback_and_missing_hardware() {
+        let info = session_info("PC-02", 1920, 1080, 30);
         let failed = SinkStatus {
             desired: SinkSelection::Km04,
             active: Some(SinkKind::Km04),
@@ -2078,11 +2140,11 @@ mod status_badge_tests {
             faulted: true,
             error_count: 3,
         };
-        let text = tile_status_text("PC-01", Some(&failed), None);
-        assert!(text.starts_with("PC-01"));
+        let text = tile_status_text(&info, Some(&failed), None);
+        assert!(text.starts_with("PC-02"));
         assert!(text.contains("KM04"));
         assert!(text.contains("故障锁定"));
-        assert!(text.contains("可能被拦截/错误计数 3"));
+        assert!(text.contains("错误 3"));
 
         let fallback = SinkStatus {
             desired: SinkSelection::Km04WithSoftwareFallback,
@@ -2092,7 +2154,7 @@ mod status_badge_tests {
             faulted: false,
             error_count: 1,
         };
-        let text = tile_status_text("PC-02", Some(&fallback), None);
+        let text = tile_status_text(&info, Some(&fallback), None);
         assert!(text.contains("软件回退"));
         assert!(text.contains("软件重放"));
 
@@ -2104,18 +2166,6 @@ mod status_badge_tests {
             faulted: false,
             error_count: 0,
         };
-        assert!(tile_status_text("PC-03", Some(&missing), None).contains("未检测到 KM04"));
-
-        let stats = VideoMetrics {
-            fps: 30,
-            kbps: 4_200,
-            latency_ms: Some(18),
-            ..Default::default()
-        };
-        let text = tile_status_text("PC-04", Some(&failed), Some(&stats));
-        assert!(text.contains("30 FPS"));
-        assert!(text.contains("4200 kbps"));
-        assert!(text.contains("18 ms"));
-        assert_eq!(tile_status_text("PC-05", None, None), "PC-05");
+        assert!(tile_status_text(&info, Some(&missing), None).contains("未检测到 KM04"));
     }
 }

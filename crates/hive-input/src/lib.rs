@@ -261,6 +261,7 @@ struct CaptureConfig {
     rect: CaptureRect,
     mode: CaptureMode,
     global_mouse: bool,
+    mouse_move: Option<Arc<dyn Fn(InputEvent) + Send + Sync>>,
 }
 
 struct HookState {
@@ -339,17 +340,30 @@ impl HookState {
     /// focused/targeted modes use the video child's WM_MOUSE* messages
     /// directly, so this hook is only installed while needed.
     fn on_mouse(&mut self, wparam: WPARAM, event: &MSLLHOOKSTRUCT) -> bool {
-        let (enabled, rect, mode) = {
+        let (enabled, rect, mode, mouse_move) = {
             let config = self.config.lock().unwrap();
-            (config.global_mouse, config.rect, config.mode)
+            (
+                config.global_mouse,
+                config.rect,
+                config.mode,
+                config.mouse_move.clone(),
+            )
         };
         if !enabled || event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
             return false;
         }
         let (x, y) = normalize_point(rect, event.pt.x, event.pt.y);
         let message = wparam.0 as u32;
+        if message == WM_MOUSEMOVE {
+            let event = InputEvent::MouseAbsolute { x, y };
+            if let Some(sink) = mouse_move {
+                sink(event);
+            } else {
+                let _ = self.events.send(HostInputEvent::Input(event));
+            }
+            return mode == CaptureMode::Exclusive;
+        }
         let input = match message {
-            WM_MOUSEMOVE => InputEvent::MouseAbsolute { x, y },
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
             | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
                 let down = matches!(
@@ -463,10 +477,27 @@ pub struct HostInputCapture {
 
 impl HostInputCapture {
     pub fn start(rect: CaptureRect, mode: CaptureMode) -> Result<Self> {
+        Self::start_inner(rect, mode, None)
+    }
+
+    pub fn start_with_mouse_sink(
+        rect: CaptureRect,
+        mode: CaptureMode,
+        mouse_move: Arc<dyn Fn(InputEvent) + Send + Sync>,
+    ) -> Result<Self> {
+        Self::start_inner(rect, mode, Some(mouse_move))
+    }
+
+    fn start_inner(
+        rect: CaptureRect,
+        mode: CaptureMode,
+        mouse_move: Option<Arc<dyn Fn(InputEvent) + Send + Sync>>,
+    ) -> Result<Self> {
         let config = Arc::new(Mutex::new(CaptureConfig {
             rect,
             mode,
             global_mouse: false,
+            mouse_move,
         }));
         let (events, receiver) = mpsc::channel();
         let (ready, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);

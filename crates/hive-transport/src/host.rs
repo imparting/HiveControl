@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use hive_protocol::input::InputEvent;
 use hive_protocol::sink::{SinkSelection, SinkStatus};
@@ -12,7 +13,190 @@ use hive_video::AssembledFrame;
 use thiserror::Error;
 use tokio::net::ToSocketAddrs;
 
-use crate::client::{AgentClient, ClientError, FrameSink};
+use crate::client::{AgentClient, ClientError, FrameSink, MouseSender};
+
+/// Fixed sampling cadence for mouse motion: 125 Hz. A gaming mouse can emit
+/// WM_MOUSEMOVE hundreds of times per second; forwarding every event floods
+/// the Agent's UDP receive buffer and replays stale positions late. Sampling
+/// the newest position at a fixed cadence keeps the queue empty, matching
+/// uulan's UDP "newest wins" behaviour while bounding packet rate.
+const MOUSE_SEND_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Shared fast path for mouse motion. HostPool updates it whenever the input
+/// gate's armed targets/readiness change; the Console UI and low-level hook
+/// feed motion into a latest-wins slot and a fixed-rate pump sends only the
+/// newest position over each armed Agent's UDP input socket.
+#[derive(Clone)]
+pub struct MouseRoute {
+    shared: Arc<MouseRouteShared>,
+}
+
+struct MouseRouteShared {
+    state: Mutex<MouseRouteState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct MouseRouteState {
+    ready: bool,
+    targets: Vec<MouseSender>,
+    pending: PendingMotion,
+}
+
+/// Coalesces motion until the next pump tick. Absolute positions supersede
+/// every earlier pending sample; relative deltas that arrive after an
+/// absolute position are kept and accumulated.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PendingMotion {
+    absolute: Option<(u16, u16)>,
+    relative: (i32, i32),
+}
+
+impl PendingMotion {
+    fn push(&mut self, event: &InputEvent) -> bool {
+        match event {
+            InputEvent::MouseAbsolute { x, y } => {
+                self.absolute = Some((*x, *y));
+                self.relative = (0, 0);
+                true
+            }
+            InputEvent::MouseRelative { dx, dy } => {
+                self.relative.0 = self.relative.0.saturating_add(i32::from(*dx));
+                self.relative.1 = self.relative.1.saturating_add(i32::from(*dy));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn has_motion(&self) -> bool {
+        self.absolute.is_some() || self.relative != (0, 0)
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl MouseRoute {
+    pub fn new() -> Self {
+        let shared = Arc::new(MouseRouteShared {
+            state: Mutex::new(MouseRouteState::default()),
+            wake: Condvar::new(),
+        });
+        let weak = Arc::downgrade(&shared);
+        let _ = std::thread::Builder::new()
+            .name("hive-mouse-route".into())
+            .spawn(move || run_mouse_route(weak));
+        Self { shared }
+    }
+
+    /// Queue mouse motion. Returns false when input is not armed or the event
+    /// is not motion. The newest absolute position is sent by the pump.
+    pub fn send(&self, event: &InputEvent) -> bool {
+        let mut state = self.shared.state.lock().unwrap();
+        if !state.ready || state.targets.is_empty() || !state.pending.push(event) {
+            return false;
+        }
+        drop(state);
+        self.shared.wake.notify_one();
+        true
+    }
+
+    /// Send buffered motion immediately. Called before discrete button events
+    /// so the Agent pointer is already at the click position.
+    pub fn flush(&self) {
+        let (targets, motion) = {
+            let mut state = self.shared.state.lock().unwrap();
+            if !state.ready || state.targets.is_empty() || !state.pending.has_motion() {
+                state.pending.clear();
+                return;
+            }
+            (state.targets.clone(), state.pending.take())
+        };
+        send_motion(&targets, motion);
+    }
+
+    fn update(&self, ready: bool, targets: Vec<MouseSender>) {
+        let mut state = self.shared.state.lock().unwrap();
+        let targets_changed = state.targets.len() != targets.len()
+            || state
+                .targets
+                .iter()
+                .zip(targets.iter())
+                .any(|(old, new)| !old.ptr_eq(new));
+        state.ready = ready;
+        state.targets = targets;
+        if !state.ready || targets_changed {
+            state.pending.clear();
+        }
+        drop(state);
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Default for MouseRoute {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn run_mouse_route(weak: Weak<MouseRouteShared>) {
+    let mut next_send = Instant::now();
+    loop {
+        let Some(shared) = weak.upgrade() else {
+            break;
+        };
+        let (targets, motion) = {
+            let mut state = shared.state.lock().unwrap();
+            loop {
+                if weak.strong_count() <= 1 {
+                    return;
+                }
+                if state.ready && !state.targets.is_empty() && state.pending.has_motion() {
+                    let now = Instant::now();
+                    if now >= next_send {
+                        break (state.targets.clone(), state.pending.take());
+                    }
+                    let wait = next_send.saturating_duration_since(now);
+                    state = shared.wake.wait_timeout(state, wait).unwrap().0;
+                } else {
+                    state = shared
+                        .wake
+                        .wait_timeout(state, Duration::from_millis(50))
+                        .unwrap()
+                        .0;
+                }
+            }
+        };
+        send_motion(&targets, motion);
+        next_send = Instant::now() + MOUSE_SEND_INTERVAL;
+    }
+}
+
+fn send_motion(targets: &[MouseSender], motion: PendingMotion) {
+    if let Some((x, y)) = motion.absolute {
+        let event = InputEvent::MouseAbsolute { x, y };
+        for target in targets {
+            target.send(&event);
+        }
+    }
+    let (mut dx, mut dy) = motion.relative;
+    while dx != 0 || dy != 0 {
+        let sx = dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let sy = dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        dx -= i32::from(sx);
+        dy -= i32::from(sy);
+        let event = InputEvent::MouseRelative { dx: sx, dy: sy };
+        for target in targets {
+            target.send(&event);
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum PoolError {
@@ -43,6 +227,7 @@ pub struct HostPool {
     sessions: BTreeMap<SessionId, SessionHandle>,
     video_profile_override: Option<VideoProfile>,
     video_sink: Option<Arc<dyn Fn(SessionId, AssembledFrame) + Send + Sync>>,
+    mouse_route: MouseRoute,
     machine_role: Option<Arc<dyn MachineRoleLock>>,
     host_role_guard: Option<RoleGuard>,
 }
@@ -55,6 +240,7 @@ impl HostPool {
             sessions: BTreeMap::new(),
             video_profile_override: None,
             video_sink: None,
+            mouse_route: MouseRoute::new(),
             machine_role: None,
             host_role_guard: None,
         }
@@ -74,6 +260,11 @@ impl HostPool {
         sink: Arc<dyn Fn(SessionId, AssembledFrame) + Send + Sync>,
     ) -> Self {
         self.video_sink = Some(sink);
+        self
+    }
+
+    pub fn with_mouse_route(mut self, route: MouseRoute) -> Self {
+        self.mouse_route = route;
         self
     }
 
@@ -361,6 +552,7 @@ impl HostPool {
                 GateAction::Release { .. } | GateAction::Drop { .. } => {}
             }
         }
+        self.refresh_mouse_route();
         Ok(())
     }
 
@@ -488,6 +680,7 @@ impl HostPool {
         for handle in self.sessions.values_mut() {
             handle.client.release_all().await?;
         }
+        self.refresh_mouse_route();
         Ok(())
     }
 
@@ -526,6 +719,8 @@ impl HostPool {
         let plan = self.policy.current_input_plan()?;
         let available: BTreeSet<SessionId> = self.sessions.keys().copied().collect();
         let actions = self.gate.set_plan(plan, &available)?;
+        // Disable direct mouse motion before awaiting release confirmations.
+        self.refresh_mouse_route();
         for action in actions {
             if let GateAction::Release { session, .. } = action {
                 let Some(handle) = self.sessions.get_mut(&session) else {
@@ -535,7 +730,27 @@ impl HostPool {
                 self.gate.input_safe(session);
             }
         }
+        self.refresh_mouse_route();
         Ok(())
+    }
+
+    fn refresh_mouse_route(&self) {
+        let ready = self.gate.is_ready();
+        let targets = if ready {
+            self.gate
+                .plan()
+                .targets
+                .iter()
+                .filter_map(|session| {
+                    self.sessions
+                        .get(session)
+                        .map(|handle| handle.client.mouse_sender())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.mouse_route.update(ready, targets);
     }
 
     async fn fail_safe_pause(&mut self) {
