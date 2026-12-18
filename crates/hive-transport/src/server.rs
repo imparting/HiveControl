@@ -11,7 +11,8 @@ use hive_protocol::frame::Frame;
 use hive_protocol::input::{decode_tcp_event, decode_udp_event, InputEvent};
 use hive_protocol::sink::{SinkSelection, SinkStatus};
 use hive_protocol::udp::{
-    decode_datagram, encode_datagram, Datagram, U_HELLO, U_NACK, U_SYNC, U_SYNC_ACK,
+    decode_datagram, encode_datagram, wall_time_us, Datagram, U_CLOCK, U_CLOCK_ACK, U_HELLO,
+    U_NACK, U_SYNC, U_SYNC_ACK,
 };
 use hive_protocol::video::{negotiate, DisplayMode, VideoProfile};
 use hive_protocol::{HostId, LeaseEpoch, BYE_REPLACED, PROTOCOL_VERSION, T_BYE, T_HIVE};
@@ -39,7 +40,7 @@ pub struct VideoRateTargets {
 pub struct AgentVideoSource {
     pub frames: broadcast::Sender<EncodedVideoFrame>,
     pub request_keyframe: Arc<dyn Fn() + Send + Sync>,
-    pub set_profile: Arc<dyn Fn(VideoProfile) -> Result<(), String> + Send + Sync>,
+    pub set_profile: Arc<dyn Fn(VideoProfile) -> Result<Option<u32>, String> + Send + Sync>,
     pub set_rate: Arc<dyn Fn(u32, u32) + Send + Sync>,
     rate_targets: Arc<Mutex<VideoRateTargets>>,
 }
@@ -49,7 +50,7 @@ impl AgentVideoSource {
         Self {
             frames,
             request_keyframe: Arc::new(|| {}),
-            set_profile: Arc::new(|_| Ok(())),
+            set_profile: Arc::new(|_| Ok(None)),
             set_rate: Arc::new(|_, _| {}),
             rate_targets: Arc::new(Mutex::new(VideoRateTargets {
                 fps: 30,
@@ -61,7 +62,7 @@ impl AgentVideoSource {
     pub fn with_callbacks(
         frames: broadcast::Sender<EncodedVideoFrame>,
         request_keyframe: Arc<dyn Fn() + Send + Sync>,
-        set_profile: Arc<dyn Fn(VideoProfile) -> Result<(), String> + Send + Sync>,
+        set_profile: Arc<dyn Fn(VideoProfile) -> Result<Option<u32>, String> + Send + Sync>,
     ) -> Self {
         Self {
             frames,
@@ -467,6 +468,24 @@ async fn handle_udp_datagram(
             payload: packet.payload.clone(),
         }) {
             let _ = socket.send_to(&reply, source).await;
+        }
+        return;
+    }
+    if packet.kind == U_CLOCK {
+        if let Ok(client_send) = <[u8; 8]>::try_from(packet.payload.as_slice()) {
+            let host_recv = wall_time_us();
+            let mut payload = Vec::with_capacity(24);
+            payload.extend_from_slice(&client_send);
+            payload.extend_from_slice(&host_recv.to_le_bytes());
+            payload.extend_from_slice(&wall_time_us().to_le_bytes());
+            if let Ok(reply) = encode_datagram(&Datagram {
+                flags: 0,
+                token: packet.token,
+                kind: U_CLOCK_ACK,
+                payload,
+            }) {
+                let _ = socket.send_to(&reply, source).await;
+            }
         }
         return;
     }
@@ -1257,7 +1276,7 @@ async fn run_video_sender(
                     awaiting_key = false;
                 }
                 if let Ok(packets) =
-                    sender.send_frame(frame.key, false, frame.capture_us, &frame.data)
+                    sender.send_frame_at(frame.id, frame.key, false, frame.capture_us, &frame.data)
                 {
                     if let Some(frame_id) = sender.last_frame_id() {
                         if !pacer.push_frame(packets, frame_id, frame.key) {
@@ -1397,10 +1416,10 @@ async fn active_loop(
                                             Err(format!("video profile worker failed: {error}"))
                                         })
                                 } else {
-                                    Ok(())
+                                    Ok(None)
                                 };
                                 match applied {
-                                    Ok(()) => {
+                                    Ok(first_frame_id) => {
                                         if let Some(source) = &config.video_source {
                                             source.set_rate_targets(
                                                 negotiated.fps as u32,
@@ -1411,7 +1430,9 @@ async fn active_loop(
                                             config,
                                             "info",
                                             "video_profile",
-                                            &format!("applied {profile:?} -> {negotiated:?}"),
+                                            &format!(
+                                                "applied {profile:?} -> {negotiated:?} first_frame_id={first_frame_id:?}"
+                                            ),
                                         );
                                         sender
                                             .send_control(
@@ -1420,6 +1441,7 @@ async fn active_loop(
                                                     lease_epoch: epoch.0,
                                                     profile,
                                                     negotiated,
+                                                    first_frame_id,
                                                 },
                                             )
                                             .await?;

@@ -91,6 +91,7 @@ const ID_CONNECT_PASSWORD_EDIT: i32 = 8002;
 
 struct Tile {
     info: SessionInfo,
+    stream_generation: u64,
     hwnd: HWND,
     status_hwnd: HWND,
     renderer: Option<RenderWorker>,
@@ -357,7 +358,7 @@ fn install_menu(hwnd: HWND) -> Result<()> {
             AppendMenuW(replay, MF_STRING, id, &HSTRING::from(label))?;
         }
         for (id, label) in [
-            (ID_VIDEO_AUTO, "自动（按会话数）"),
+            (ID_VIDEO_AUTO, "自动（单路 1080p · 30 fps）"),
             (ID_VIDEO_SMOOTH, "流畅优先 · 1080p · 30 fps · 3 Mbit/s"),
             (ID_VIDEO_NATIVE, "原画 · 原生分辨率 · 最高 144 fps"),
             (ID_VIDEO_QHD, "2K 超清 · 最高 120 fps"),
@@ -590,10 +591,12 @@ impl ConsoleState {
             SendMessageW(status_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         }
         self.by_control_id.insert(control_id, info.session);
+        let stream_generation = info.stream_generation;
         self.tiles.insert(
             info.session,
             Tile {
                 info,
+                stream_generation,
                 hwnd,
                 status_hwnd,
                 renderer: None,
@@ -630,21 +633,19 @@ impl ConsoleState {
             self.add_session(info);
             return;
         };
-        let changed = tile.info.width != info.width
-            || tile.info.height != info.height
-            || tile.info.fps != info.fps;
+        let stream_changed = tile.stream_generation != info.stream_generation;
         tile.info = info;
-        if changed {
-            // Profile/resolution changes rebuild the encoder and decoder.
-            // Recreate the renderer so the swap chain and decoder always match
-            // the newly negotiated stream size, and clear stale metrics from
-            // the old stream until the new one publishes its first second.
-            tile.renderer = None;
+        tile.stream_generation = tile.info.stream_generation;
+        if stream_changed {
+            // The render thread swaps only the decoder at the replacement
+            // encoder's first keyframe. Keep its D3D11 swap chain alive; just
+            // clear metrics until the new stream publishes its first second.
             tile.metrics = Arc::new(Mutex::new(VideoMetrics::default()));
         }
+        let needs_renderer = tile.renderer.is_none();
         self.refresh_tile_status(session);
         self.layout_tiles();
-        if changed {
+        if needs_renderer {
             self.start_tile_renderer(session);
         }
     }
@@ -1939,6 +1940,11 @@ fn tile_status_text(
         Some(stats) if measured => stats.fps,
         _ => info.fps,
     };
+    let fps_text = if measured && fps != info.fps {
+        format!("{fps}/{} fps", info.fps)
+    } else {
+        format!("{fps} fps")
+    };
     let latency = match stats.and_then(|stats| stats.latency_ms) {
         Some(ms) if measured => format!("{ms} ms"),
         _ => "-- ms".to_owned(),
@@ -1948,7 +1954,7 @@ fn tile_status_text(
         _ => "-- Mbit/s".to_owned(),
     };
     let mut text = format!(
-        "{} · {}×{} · H.264 · {fps} fps · {latency} · {bitrate}",
+        "{} · {}×{} · H.264 · {fps_text} · {latency} · {bitrate}",
         info.label, info.width, info.height
     );
     if let Some(status) = status {
@@ -2163,6 +2169,7 @@ mod status_badge_tests {
             height,
             fps,
             max_kbps: 3_000,
+            stream_generation: 0,
         }
     }
 
@@ -2199,7 +2206,7 @@ mod status_badge_tests {
             ..Default::default()
         };
         let text = tile_status_text(&info, None, Some(&no_latency));
-        assert!(text.contains("24 fps"));
+        assert!(text.contains("24/30 fps"));
         assert!(text.contains("-- ms"));
         assert!(text.contains("0.9 Mbit/s"));
     }

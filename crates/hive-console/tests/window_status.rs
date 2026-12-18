@@ -215,11 +215,12 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         "tile status badge must stay above the video tile (badge={badge_index}, tile={tile_index})"
     );
 
-    for index in 0..24u8 {
+    for index in 0..24u32 {
         let _ = video_tx.send(EncodedVideoFrame {
+            id: index,
             key: true,
             capture_us: unix_time_us(),
-            data: vec![index; 2048],
+            data: vec![index as u8; 2048],
         });
         std::thread::sleep(Duration::from_millis(50));
     }

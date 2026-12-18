@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,11 @@ use hive_protocol::control::{
 use hive_protocol::frame::Frame;
 use hive_protocol::input::{encode_tcp_event, encode_udp_event, InputEvent};
 use hive_protocol::sink::{SinkSelection, SinkStatus};
-use hive_protocol::udp::{decode_datagram, encode_datagram, Datagram, U_HELLO, U_SYNC, U_SYNC_ACK};
-use hive_protocol::video::{DisplayMode, NegotiatedVideo, VideoProfile};
+use hive_protocol::udp::{
+    decode_datagram, encode_datagram, wall_time_us, Datagram, U_CLOCK, U_CLOCK_ACK, U_HELLO,
+    U_SYNC, U_SYNC_ACK,
+};
+use hive_protocol::video::{AppliedVideoProfile, DisplayMode, VideoProfile};
 use hive_protocol::{HostId, LeaseEpoch, ProtocolError, PROTOCOL_VERSION, T_BYE, T_HIVE};
 use hive_video::{encode_nack_datagram, AssembledFrame, ReassemblyEvent, VideoReceiver};
 use thiserror::Error;
@@ -26,6 +29,45 @@ use crate::{read_frame, write_frame, TransportError};
 pub const DEFAULT_AGENT_PORT: u16 = 47810;
 
 pub type FrameSink = Arc<dyn Fn(AssembledFrame) + Send + Sync>;
+
+/// uulan-style NTP-lite clock calibration for end-to-end video latency.
+/// Samples come from UDP clock pings; the lowest-RTT sample in the recent
+/// window wins so transient Wi-Fi queuing does not bias the offset.
+#[derive(Default)]
+struct ClockSync {
+    offset_us: AtomicI64,
+    valid: AtomicBool,
+    samples: Mutex<VecDeque<(u64, i64)>>,
+}
+
+impl ClockSync {
+    fn add_sample(&self, rtt_us: u64, offset_us: i64) {
+        if rtt_us > 2_000_000 {
+            return;
+        }
+        let mut samples = self.samples.lock().unwrap();
+        samples.push_back((rtt_us, offset_us));
+        while samples.len() > 32 {
+            samples.pop_front();
+        }
+        if let Some((_, best_offset)) = samples.iter().min_by_key(|(rtt, _)| *rtt) {
+            self.offset_us.store(*best_offset, Ordering::Relaxed);
+            self.valid.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.valid.load(Ordering::Relaxed)
+    }
+
+    fn host_to_local(&self, host_us: u64) -> Option<u64> {
+        if !self.is_valid() {
+            return None;
+        }
+        let local = host_us as i128 - self.offset_us.load(Ordering::Relaxed) as i128;
+        (local > 0 && local <= u64::MAX as i128).then_some(local as u64)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -395,7 +437,7 @@ impl AgentClient {
     pub async fn set_video_profile(
         &mut self,
         profile: VideoProfile,
-    ) -> Result<NegotiatedVideo, ClientError> {
+    ) -> Result<AppliedVideoProfile, ClientError> {
         let request_id = self.next_id();
         send_control(
             &mut self.stream,
@@ -412,8 +454,14 @@ impl AgentClient {
                 ControlMessage::VideoProfileApplied {
                     lease_epoch,
                     negotiated,
+                    first_frame_id,
                     ..
-                } if lease_epoch == self.lease_epoch.0 => return Ok(negotiated),
+                } if lease_epoch == self.lease_epoch.0 => {
+                    return Ok(AppliedVideoProfile {
+                        negotiated,
+                        first_frame_id,
+                    });
+                }
                 ControlMessage::Error { code, message } => {
                     return Err(ClientError::Server { code, message });
                 }
@@ -741,11 +789,15 @@ async fn run_udp_receiver(
     keyframe_requested: Arc<AtomicBool>,
 ) {
     let mut video = VideoReceiver::new(token);
+    let clock = ClockSync::default();
     let mut buffer = [0u8; 2048];
     let mut tick = tokio::time::interval(Duration::from_millis(2));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let _ = send_udp_hello(&socket, token, 0).await;
+    let started = Instant::now();
+    let mut last_clock = Instant::now();
     let mut last_hello = Instant::now();
+    let mut hello_sent = false;
+    let _ = send_udp_clock(&socket, token).await;
 
     loop {
         tokio::select! {
@@ -764,12 +816,26 @@ async fn run_udp_receiver(
                     }
                     continue;
                 }
+                if packet.kind == U_CLOCK_ACK {
+                    if let Ok(bytes) = <[u8; 24]>::try_from(packet.payload.as_slice()) {
+                        let c1 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                        let h2 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                        let h3 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+                        let c4 = wall_time_us();
+                        let host_proc = h3.saturating_sub(h2);
+                        let rtt = c4.saturating_sub(c1).saturating_sub(host_proc);
+                        let offset = ((h2 as i128 - c1 as i128) + (h3 as i128 - c4 as i128)) / 2;
+                        clock.add_sample(rtt, offset as i64);
+                    }
+                    continue;
+                }
                 if let Ok(events) = video.receive(&packet, udp_now_ms()) {
                     dispatch_video_events(
                         events,
                         token,
                         &socket,
                         &frames,
+                        &clock,
                         &last_frame_id,
                         &keyframe_requested,
                     )
@@ -783,21 +849,30 @@ async fn run_udp_receiver(
                         token,
                         &socket,
                         &frames,
+                        &clock,
                         &last_frame_id,
                         &keyframe_requested,
                     )
                     .await;
                 }
-                // Like uulan: retry quickly until video starts, then keep the
-                // UDP endpoint warm at 1 Hz. The Agent deduplicates repeated
-                // endpoint announcements so this never forces extra keyframes.
+                if last_clock.elapsed() >= Duration::from_millis(250) {
+                    last_clock = Instant::now();
+                    let _ = send_udp_clock(&socket, token).await;
+                }
+                // Give the first clock round-trip a chance to finish before
+                // requesting video, so the first frames already carry a
+                // calibrated local capture timestamp.
                 let hello_every = if last_frame_id.load(Ordering::Relaxed) == 0 {
                     Duration::from_millis(50)
                 } else {
                     Duration::from_secs(1)
                 };
-                if last_hello.elapsed() >= hello_every {
+                let clock_ready = clock.is_valid() || started.elapsed() >= Duration::from_millis(250);
+                if (!hello_sent && clock_ready)
+                    || (hello_sent && last_hello.elapsed() >= hello_every)
+                {
                     last_hello = Instant::now();
+                    hello_sent = true;
                     let last = last_frame_id.load(Ordering::Relaxed);
                     let _ = send_udp_hello(&socket, token, last).await;
                 }
@@ -811,13 +886,17 @@ async fn dispatch_video_events(
     token: u32,
     socket: &UdpSocket,
     frames: &FrameSink,
+    clock: &ClockSync,
     last_frame_id: &AtomicU32,
     keyframe_requested: &AtomicBool,
 ) {
     for event in events {
         match event {
-            ReassemblyEvent::Frame(frame) => {
+            ReassemblyEvent::Frame(mut frame) => {
                 last_frame_id.store(frame.id, Ordering::Relaxed);
+                // uulan converts capture time with the calibrated host→local
+                // offset before the frame reaches the renderer.
+                frame.capture_us = clock.host_to_local(frame.capture_us).unwrap_or(0);
                 frames(frame);
             }
             ReassemblyEvent::Nack(nack) => {
@@ -830,6 +909,17 @@ async fn dispatch_video_events(
             }
         }
     }
+}
+
+async fn send_udp_clock(socket: &UdpSocket, token: u32) -> Result<(), ClientError> {
+    let datagram = encode_datagram(&Datagram {
+        flags: 0,
+        token,
+        kind: U_CLOCK,
+        payload: wall_time_us().to_le_bytes().to_vec(),
+    })?;
+    socket.send(&datagram).await?;
+    Ok(())
 }
 
 async fn send_udp_hello(
@@ -921,5 +1011,27 @@ mod address_tests {
         assert_eq!(normalize_agent_address("[fe80::1]"), "[fe80::1]:47810");
         assert_eq!(normalize_agent_address("fe80::1"), "[fe80::1]:47810");
         assert_eq!(normalize_agent_address(""), "");
+    }
+}
+
+#[cfg(test)]
+mod clock_sync_tests {
+    use super::*;
+
+    #[test]
+    fn clock_sync_translates_host_capture_time_to_local_time() {
+        let clock = ClockSync::default();
+        assert_eq!(clock.host_to_local(5_000), None);
+        // c1=1000, h2=2100, h3=2110, c4=3010 => offset=100, rtt=1990.
+        clock.add_sample(1_990, 100);
+        assert_eq!(clock.host_to_local(5_000), Some(4_900));
+    }
+
+    #[test]
+    fn clock_sync_prefers_the_lowest_rtt_sample() {
+        let clock = ClockSync::default();
+        clock.add_sample(5_000, 400);
+        clock.add_sample(300, -25);
+        assert_eq!(clock.host_to_local(1_000), Some(1_025));
     }
 }

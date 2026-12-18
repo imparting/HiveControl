@@ -78,6 +78,7 @@ pub async fn run_self_test() -> anyhow::Result<()> {
     for _ in 0..20 {
         video_tx
             .send(EncodedVideoFrame {
+                id: 0,
                 key: true,
                 capture_us: 42,
                 data: video_bytes.clone(),

@@ -363,6 +363,7 @@ async fn run_agent(listen: String, password: String) -> anyhow::Result<()> {
     let frame_sink = video_tx.clone();
     let output: Output = Arc::new(move |encoded| {
         let _ = frame_sink.send(EncodedVideoFrame {
+            id: encoded.id,
             key: encoded.key,
             capture_us: encoded.capture_us,
             data: encoded.data,

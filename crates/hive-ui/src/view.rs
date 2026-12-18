@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::channel::mpsc as futures_mpsc;
@@ -29,6 +29,17 @@ use crate::theme;
 const WINDOW_SIZE: (f32, f32) = (1220., 780.);
 const SIDEBAR_W: f32 = 172.;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn app_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../resources/app-icon.png").to_vec(),
+        ))
+    })
+    .clone()
+}
 
 fn startup_event(level: &str, event: &str, message: &str) {
     let _ = hive_service::logging::append_startup_event(level, event, message);
@@ -622,6 +633,13 @@ impl MainView {
                     h_flex()
                         .gap_2()
                         .text_sm()
+                        .child(
+                            img(ImageSource::Image(app_icon()))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain),
+                        )
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("HiveControl"))
                         .child(div().text_color(theme.muted_foreground).child("/"))
                         .child(

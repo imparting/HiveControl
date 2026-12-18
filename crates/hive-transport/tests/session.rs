@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use hive_protocol::control::ControlReject;
 use hive_protocol::input::{InputEvent, MouseButton};
+use hive_protocol::udp::wall_time_us;
 use hive_protocol::video::{DisplayMode, VideoProfile};
 use hive_protocol::HostId;
 use hive_session::lease::{MachineRoleError, MachineRoleLock, RoleGuard};
@@ -208,6 +209,7 @@ async fn video_profile_command_returns_the_negotiated_stream_shape() {
         .set_video_profile(VideoProfile::grid9())
         .await
         .unwrap();
+    let negotiated = negotiated.negotiated;
     assert_eq!(
         (
             negotiated.width,
@@ -257,12 +259,14 @@ async fn broadcast_encoded_frames_cross_the_real_udp_video_path() {
     });
     let mut client = AgentClient::connect(address, "secret").await.unwrap();
     let data: Vec<u8> = (0..5000).map(|value| (value % 251) as u8).collect();
+    let captured_at = wall_time_us();
     let mut received = None;
-    for _ in 0..20 {
+    for index in 0..20u32 {
         video_tx
             .send(EncodedVideoFrame {
+                id: index,
                 key: true,
-                capture_us: 123,
+                capture_us: captured_at,
                 data: data.clone(),
             })
             .unwrap();
@@ -276,6 +280,11 @@ async fn broadcast_encoded_frames_cross_the_real_udp_video_path() {
     let frame = received.expect("video frame over UDP");
     assert!(frame.key);
     assert_eq!(frame.data, data);
+    assert!(
+        frame.capture_us > 1_000_000_000_000_000,
+        "UDP clock sync should translate capture time into the viewer wall clock"
+    );
+    assert!(wall_time_us().saturating_sub(frame.capture_us) < 2_000_000);
     server.abort();
 }
 
@@ -303,9 +312,10 @@ async fn agent_survives_viewer_close_and_accepts_a_forced_reconnect() {
         let _ = serve_agent(listener, config).await;
     });
     let mut first = AgentClient::connect(address, "secret").await.unwrap();
-    for _ in 0..20 {
+    for index in 0..20u32 {
         video_tx
             .send(EncodedVideoFrame {
+                id: index,
                 key: true,
                 capture_us: 1,
                 data: vec![1; 4096],
@@ -319,8 +329,9 @@ async fn agent_survives_viewer_close_and_accepts_a_forced_reconnect() {
         }
     }
     drop(first);
-    for _ in 0..5 {
+    for index in 0..5u32 {
         let _ = video_tx.send(EncodedVideoFrame {
+            id: 100 + index,
             key: true,
             capture_us: 2,
             data: vec![2; 4096],
@@ -667,7 +678,7 @@ async fn repeated_udp_hello_does_not_force_periodic_keyframes() {
             Arc::new(move || {
                 requests_for_callback.fetch_add(1, Ordering::SeqCst);
             }),
-            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(None)),
         )),
         sink_control: None,
         display_control: None,
@@ -717,7 +728,7 @@ async fn viewer_can_request_one_immediate_keyframe() {
             Arc::new(move || {
                 requests_for_callback.fetch_add(1, Ordering::SeqCst);
             }),
-            Arc::new(|_| Ok(())),
+            Arc::new(|_| Ok(None)),
         )),
         sink_control: None,
         display_control: None,
@@ -762,7 +773,7 @@ async fn video_profile_response_waits_until_capture_applies_the_profile() {
             Arc::new(move |_| {
                 std::thread::sleep(Duration::from_millis(80));
                 applied_for_callback.store(true, Ordering::SeqCst);
-                Ok(())
+                Ok(None)
             }),
         )),
         sink_control: None,
@@ -821,6 +832,45 @@ async fn video_profile_failure_is_reported_instead_of_claiming_success() {
                     && message.contains("encoder rejected replacement profile")
         ),
         "unexpected profile error: {error:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_profile_applied_carries_the_replacement_encoder_first_frame_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (video_tx, _) = tokio::sync::broadcast::channel(4);
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x9923),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        display: display(1920, 1080),
+        video_source: Some(AgentVideoSource::with_callbacks(
+            video_tx,
+            Arc::new(|| {}),
+            Arc::new(|_| Ok(Some(77))),
+        )),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = tokio::spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    let mut client = AgentClient::connect(address, "secret").await.unwrap();
+    let applied = client.set_video_profile(VideoProfile::hd()).await.unwrap();
+    assert_eq!(applied.first_frame_id, Some(77));
+    assert_eq!(
+        (
+            applied.negotiated.width,
+            applied.negotiated.height,
+            applied.negotiated.fps
+        ),
+        (1280, 720, 60)
     );
     server.abort();
 }

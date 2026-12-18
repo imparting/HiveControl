@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hive_protocol::video::{DisplayMode, VideoProfile};
@@ -10,7 +10,7 @@ use hive_session::gate::InputMode;
 use hive_session::lease::{MachineRoleError, MachineRoleLock, RoleGuard};
 use hive_session::policy::{Layout, TargetSelector};
 use hive_sinks::{RecordingSink, SinkKind};
-use hive_transport::host::{HostPool, MouseRoute};
+use hive_transport::host::{HostPool, MouseRoute, StreamSwitch};
 use hive_transport::server::{serve_agent, AgentConfig};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -316,7 +316,13 @@ async fn pool_grows_layout_and_rebalances_profiles_as_agents_join_and_leave() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display() {
     let a1 = agent(1, display(1774, 996)).await;
-    let mut pool = HostPool::new();
+    let events = Arc::new(Mutex::new(
+        Vec::<(hive_protocol::SessionId, StreamSwitch)>::new(),
+    ));
+    let events_for_hook = Arc::clone(&events);
+    let mut pool = HostPool::new().with_stream_switch_hook(Arc::new(move |session, switch| {
+        events_for_hook.lock().unwrap().push((session, switch));
+    }));
     let session = pool
         .connect("small".into(), a1.address, "secret")
         .await
@@ -333,6 +339,7 @@ async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display()
         (VideoProfile::qhd(), (1774, 996, 60, 15_902)),
         (VideoProfile::native(), (1774, 996, 60, 31_804)),
     ] {
+        events.lock().unwrap().clear();
         pool.set_video_profile_override(Some(profile))
             .await
             .unwrap();
@@ -342,6 +349,16 @@ async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display()
             expected,
             "profile {profile:?} did not change the negotiated stream"
         );
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(matches!(recorded[0], (id, StreamSwitch::Begin) if id == session));
+        assert!(matches!(
+            recorded[1],
+            (id, StreamSwitch::Applied { negotiated, first_frame_id })
+                if id == session
+                    && negotiated == video
+                    && first_frame_id.is_none()
+        ));
     }
 
     pool.set_video_profile_override(None).await.unwrap();
@@ -350,6 +367,7 @@ async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display()
         (auto.width, auto.height, auto.fps, auto.max_kbps),
         (1774, 996, 30, 3_000)
     );
+    assert_eq!(pool.stream_generation(session), Some(5));
     a1.task.abort();
 }
 

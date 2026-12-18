@@ -1,4 +1,14 @@
 use crate::{ProtocolError, NO_UDP_MAGIC};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// UTC wall-clock microseconds shared by capture and clock-sync timestamps.
+pub fn wall_time_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 pub const U_VIDEO: u8 = 0x10;
 pub const U_HELLO: u8 = 0x11;
@@ -6,6 +16,8 @@ pub const U_NACK: u8 = 0x13;
 pub const U_HEARTBEAT: u8 = 0x16;
 pub const U_SYNC: u8 = 0x1a;
 pub const U_SYNC_ACK: u8 = 0x1b;
+pub const U_CLOCK: u8 = 0x1c;
+pub const U_CLOCK_ACK: u8 = 0x1d;
 pub const UDP_HEADER_LEN: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -53,6 +53,8 @@ pub enum ControlMessage {
         lease_epoch: u64,
         profile: VideoProfile,
         negotiated: NegotiatedVideo,
+        #[serde(default)]
+        first_frame_id: Option<u32>,
     },
     RequestKeyframe {
         lease_epoch: u64,

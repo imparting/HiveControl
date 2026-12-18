@@ -152,6 +152,15 @@ pub struct NegotiatedVideo {
     pub max_kbps: u32,
 }
 
+/// Result of a successful `SetVideoProfile` command. `first_frame_id` is the
+/// encoder-assigned id of the first frame produced by the replacement encoder;
+/// `None` means the active encoder did not need rebuilding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedVideoProfile {
+    pub negotiated: NegotiatedVideo,
+    pub first_frame_id: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum VideoError {
     #[error("video profile is invalid")]

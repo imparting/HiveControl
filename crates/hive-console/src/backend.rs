@@ -6,7 +6,7 @@ use hive_protocol::{AgentId, SessionId};
 use hive_session::gate::InputMode;
 use hive_session::policy::{GroupId, Layout, TargetSelector};
 use hive_transport::client::ClientError;
-use hive_transport::host::{HostPool, MouseRoute, PoolError};
+use hive_transport::host::{HostPool, MouseRoute, PoolError, StreamSwitch};
 
 use crate::render::VideoHub;
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,7 @@ pub struct SessionInfo {
     pub height: u32,
     pub fps: u32,
     pub max_kbps: u32,
+    pub stream_generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +192,7 @@ async fn run_backend(
     mouse_route: MouseRoute,
 ) {
     let sink_video = std::sync::Arc::clone(&video);
+    let switch_video = std::sync::Arc::clone(&video);
     let mut pool = HostPool::new()
         .with_machine_role(std::sync::Arc::new(
             hive_service::role::WindowsMachineRoleLock::new(),
@@ -198,6 +200,20 @@ async fn run_backend(
         .with_mouse_route(mouse_route)
         .with_video_sink(std::sync::Arc::new(move |session, frame| {
             sink_video.push(session, frame);
+        }))
+        .with_stream_switch_hook(std::sync::Arc::new(move |session, switch| match switch {
+            StreamSwitch::Begin => switch_video.begin_stream_switch(session),
+            StreamSwitch::Applied {
+                negotiated,
+                first_frame_id,
+            } => switch_video.apply_stream_switch(
+                session,
+                u32::from(negotiated.width),
+                u32::from(negotiated.height),
+                u32::from(negotiated.fps),
+                first_frame_id,
+            ),
+            StreamSwitch::Cancelled => switch_video.cancel_stream_switch(session),
         }));
     load_saved_groups(&mut pool).await;
     let mut pending_alignment: Option<PendingAlignment> = None;
@@ -809,6 +825,7 @@ fn session_info(pool: &HostPool, session: SessionId) -> Option<SessionInfo> {
         height: u32::from(video.height),
         fps: u32::from(video.fps),
         max_kbps: video.max_kbps,
+        stream_generation: pool.stream_generation(session)?,
     })
 }
 

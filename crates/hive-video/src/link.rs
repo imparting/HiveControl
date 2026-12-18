@@ -9,6 +9,7 @@ const HISTORY_FRAMES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedVideoFrame {
+    pub id: u32,
     pub key: bool,
     pub capture_us: u64,
     pub data: Vec<u8>,
@@ -38,6 +39,32 @@ impl VideoSender {
     ) -> Result<Vec<Vec<u8>>, VideoError> {
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
+        self.push_frame(frame_id, key, small, capture_us, data)
+    }
+
+    /// Sends a frame using the encoder's own monotonically increasing id. The
+    /// id is shared across quality/profile switches so the viewer can map a
+    /// stream descriptor to the exact first frame of the replacement encoder.
+    pub fn send_frame_at(
+        &mut self,
+        frame_id: u32,
+        key: bool,
+        small: bool,
+        capture_us: u64,
+        data: &[u8],
+    ) -> Result<Vec<Vec<u8>>, VideoError> {
+        self.next_frame_id = frame_id.wrapping_add(1);
+        self.push_frame(frame_id, key, small, capture_us, data)
+    }
+
+    fn push_frame(
+        &mut self,
+        frame_id: u32,
+        key: bool,
+        small: bool,
+        capture_us: u64,
+        data: &[u8],
+    ) -> Result<Vec<Vec<u8>>, VideoError> {
         let packets = fragment_frame(self.token, frame_id, key, small, capture_us, data)?;
         self.history.push_back((frame_id, packets.clone()));
         while self.history.len() > HISTORY_FRAMES {

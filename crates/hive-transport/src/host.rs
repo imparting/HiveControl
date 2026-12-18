@@ -212,6 +212,21 @@ pub enum PoolError {
     UnknownSession,
 }
 
+/// Stream-boundary lifecycle emitted around an Agent profile renegotiation.
+/// The video queue holds incoming frames during `Begin` and resumes only after
+/// `Applied` supplies the replacement encoder's first frame id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamSwitch {
+    Begin,
+    Applied {
+        negotiated: NegotiatedVideo,
+        first_frame_id: Option<u32>,
+    },
+    Cancelled,
+}
+
+pub type StreamSwitchHook = Arc<dyn Fn(SessionId, StreamSwitch) + Send + Sync>;
+
 struct SessionHandle {
     agent_id: AgentId,
     label: String,
@@ -219,6 +234,7 @@ struct SessionHandle {
     client: AgentClient,
     desired_profile: VideoProfile,
     negotiated_video: NegotiatedVideo,
+    stream_generation: u64,
 }
 
 pub struct HostPool {
@@ -227,6 +243,7 @@ pub struct HostPool {
     sessions: BTreeMap<SessionId, SessionHandle>,
     video_profile_override: Option<VideoProfile>,
     video_sink: Option<Arc<dyn Fn(SessionId, AssembledFrame) + Send + Sync>>,
+    stream_switch: Option<StreamSwitchHook>,
     mouse_route: MouseRoute,
     machine_role: Option<Arc<dyn MachineRoleLock>>,
     host_role_guard: Option<RoleGuard>,
@@ -240,6 +257,7 @@ impl HostPool {
             sessions: BTreeMap::new(),
             video_profile_override: None,
             video_sink: None,
+            stream_switch: None,
             mouse_route: MouseRoute::new(),
             machine_role: None,
             host_role_guard: None,
@@ -260,6 +278,11 @@ impl HostPool {
         sink: Arc<dyn Fn(SessionId, AssembledFrame) + Send + Sync>,
     ) -> Self {
         self.video_sink = Some(sink);
+        self
+    }
+
+    pub fn with_stream_switch_hook(mut self, hook: StreamSwitchHook) -> Self {
+        self.stream_switch = Some(hook);
         self
     }
 
@@ -363,7 +386,7 @@ impl HostPool {
             .add_session(session_id, agent_id, label.clone(), display)?;
         let desired_profile = self.desired_video_profile(session_id, self.sessions.len() + 1)?;
         let negotiated_video = match client.set_video_profile(desired_profile).await {
-            Ok(negotiated) => negotiated,
+            Ok(applied) => applied.negotiated,
             Err(error) => {
                 let _ = self.policy.remove_session(session_id);
                 return Err(error.into());
@@ -378,6 +401,7 @@ impl HostPool {
                 client,
                 desired_profile,
                 negotiated_video,
+                stream_generation: 0,
             },
         );
         // A new grid member can lower the quality target for every existing
@@ -534,6 +558,12 @@ impl HostPool {
         self.sessions
             .get(&session_id)
             .map(|handle| handle.negotiated_video)
+    }
+
+    pub fn stream_generation(&self, session_id: SessionId) -> Option<u64> {
+        self.sessions
+            .get(&session_id)
+            .map(|handle| handle.stream_generation)
     }
 
     pub fn agent_id(&self, session_id: SessionId) -> Option<AgentId> {
@@ -701,26 +731,84 @@ impl HostPool {
 
     async fn reapply_video_profile(&mut self, session_id: SessionId) -> Result<(), PoolError> {
         let desired = self.desired_video_profile(session_id, self.sessions.len().max(1))?;
-        let handle = self
+        let hook = self.stream_switch.clone();
+        if let Some(hook) = &hook {
+            hook(session_id, StreamSwitch::Begin);
+        }
+        let result = self
             .sessions
             .get_mut(&session_id)
-            .ok_or(PoolError::UnknownSession)?;
-        let negotiated = handle.client.set_video_profile(desired).await?;
-        handle.desired_profile = desired;
-        handle.negotiated_video = negotiated;
-        Ok(())
+            .ok_or(PoolError::UnknownSession)?
+            .client
+            .set_video_profile(desired)
+            .await;
+        match result {
+            Ok(applied) => {
+                let handle = self.sessions.get_mut(&session_id).unwrap();
+                handle.desired_profile = desired;
+                handle.negotiated_video = applied.negotiated;
+                handle.stream_generation = handle.stream_generation.wrapping_add(1);
+                if let Some(hook) = &hook {
+                    hook(
+                        session_id,
+                        StreamSwitch::Applied {
+                            negotiated: applied.negotiated,
+                            first_frame_id: applied.first_frame_id,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(hook) = &hook {
+                    hook(session_id, StreamSwitch::Cancelled);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     async fn sync_video_profiles(&mut self) -> Result<(), PoolError> {
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         let connected_count = ids.len().max(1);
+        let hook = self.stream_switch.clone();
         for session_id in ids {
             let desired = self.desired_video_profile(session_id, connected_count)?;
-            let handle = self.sessions.get_mut(&session_id).unwrap();
-            if handle.desired_profile != desired {
-                let negotiated = handle.client.set_video_profile(desired).await?;
-                handle.desired_profile = desired;
-                handle.negotiated_video = negotiated;
+            if self.sessions.get(&session_id).unwrap().desired_profile == desired {
+                continue;
+            }
+            if let Some(hook) = &hook {
+                hook(session_id, StreamSwitch::Begin);
+            }
+            let result = self
+                .sessions
+                .get_mut(&session_id)
+                .unwrap()
+                .client
+                .set_video_profile(desired)
+                .await;
+            match result {
+                Ok(applied) => {
+                    let handle = self.sessions.get_mut(&session_id).unwrap();
+                    handle.desired_profile = desired;
+                    handle.negotiated_video = applied.negotiated;
+                    handle.stream_generation = handle.stream_generation.wrapping_add(1);
+                    if let Some(hook) = &hook {
+                        hook(
+                            session_id,
+                            StreamSwitch::Applied {
+                                negotiated: applied.negotiated,
+                                first_frame_id: applied.first_frame_id,
+                            },
+                        );
+                    }
+                }
+                Err(error) => {
+                    if let Some(hook) = &hook {
+                        hook(session_id, StreamSwitch::Cancelled);
+                    }
+                    return Err(error.into());
+                }
             }
         }
         Ok(())

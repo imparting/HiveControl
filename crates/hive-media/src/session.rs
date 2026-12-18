@@ -37,6 +37,15 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     pub fn new(display: &Display, profile: &VideoProfile, sink: Output) -> Result<Self> {
+        Self::new_with_next_id(display, profile, sink, Arc::new(AtomicU32::new(0)))
+    }
+
+    fn new_with_next_id(
+        display: &Display,
+        profile: &VideoProfile,
+        sink: Output,
+        next_id: Arc<AtomicU32>,
+    ) -> Result<Self> {
         let output: Output = Arc::new(move |mut encoded: Encoded| {
             encoded.capture_us = crate::wall_time_us(encoded.capture_us);
             sink(encoded);
@@ -59,7 +68,6 @@ impl CaptureSession {
         });
         let negotiated = negotiate(profile, &display_mode)
             .context("negotiate capture dimensions from the display mode")?;
-        let next_id = Arc::new(AtomicU32::new(0));
         let stats = Arc::new(EncStats::default());
         let encoder = build_encoder(
             &capture,
@@ -136,21 +144,45 @@ impl CaptureSession {
     /// Rebuilds the encoder for a new Host layout profile while keeping the capture
     /// device and output callback. The previous encoder stays active until the new
     /// one has been created successfully.
-    pub fn set_profile(&mut self, profile: VideoProfile) -> Result<()> {
+    pub fn set_profile(&mut self, profile: VideoProfile) -> Result<Option<u32>> {
         self.refresh_display_mode();
         let negotiated = negotiate(&profile, &self.display_mode)
             .context("negotiate replacement capture profile")?;
+        let width = u32::from(negotiated.width);
+        let height = u32::from(negotiated.height);
+        let fps = u32::from(negotiated.fps);
         if self.profile == profile
-            && self.width == u32::from(negotiated.width)
-            && self.height == u32::from(negotiated.height)
-            && self.fps == u32::from(negotiated.fps)
+            && self.width == width
+            && self.height == height
+            && self.fps == fps
             && self.kbps == negotiated.max_kbps
         {
             // HostPool re-applies the desired profile after connecting. Do not
             // tear down a healthy encoder when nothing actually changed; just
             // ask for a fresh reference frame for the new viewer.
             self.request_keyframe();
-            return Ok(());
+            return Ok(None);
+        }
+        if self.width == width && self.height == height {
+            // Resolution is unchanged: an active MFT/software encoder can
+            // change FPS and bitrate in place. Rebuilding it here made an
+            // otherwise instant 30→60 / bitrate switch pause for hundreds of
+            // milliseconds. A keyframe at the next encoder id lets the viewer
+            // swap only its decoder when FPS changed; bitrate-only changes
+            // need no decoder handoff at all.
+            let fps_changed = self.fps != fps;
+            let kbps_changed = self.kbps != negotiated.max_kbps;
+            if fps_changed || kbps_changed {
+                self.encoder.set_rate(fps, negotiated.max_kbps);
+                self.fps = fps;
+                self.kbps = negotiated.max_kbps;
+                if fps_changed {
+                    self.next_frame_at = Instant::now();
+                }
+            }
+            self.profile = profile;
+            self.request_keyframe();
+            return Ok(fps_changed.then(|| self.next_id.load(Ordering::Relaxed)));
         }
         let encoder = build_encoder(
             &self.capture,
@@ -159,16 +191,20 @@ impl CaptureSession {
             Arc::clone(&self.output),
             Arc::clone(&self.stats),
         )?;
+        // Dropping the previous encoder drains any in-flight picture before
+        // the first id is sampled, so first_frame_id is the first frame the
+        // replacement encoder can possibly emit.
         self.encoder = encoder;
+        let first_frame_id = self.next_id.load(Ordering::Relaxed);
         self.profile = profile;
-        self.width = u32::from(negotiated.width);
-        self.height = u32::from(negotiated.height);
-        self.fps = u32::from(negotiated.fps);
+        self.width = width;
+        self.height = height;
+        self.fps = fps;
         self.kbps = negotiated.max_kbps;
         self.pending_capture_us = None;
         self.next_frame_at = Instant::now();
         self.request_keyframe();
-        Ok(())
+        Ok(Some(first_frame_id))
     }
 
     fn refresh_display_mode(&mut self) {
@@ -274,7 +310,7 @@ pub struct CaptureMetadata {
 enum CaptureCommand {
     SetProfile {
         profile: VideoProfile,
-        reply: mpsc::SyncSender<Result<(), String>>,
+        reply: mpsc::SyncSender<Result<Option<u32>, String>>,
     },
     SetRate {
         fps: u32,
@@ -305,14 +341,22 @@ impl CaptureThread {
             .name("hive-capture".into())
             .spawn(move || {
                 let mut active_profile = profile;
-                let mut session =
-                    match CaptureSession::new(&display, &active_profile, Arc::clone(&output)) {
-                        Ok(session) => session,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(format!("{error:#}")));
-                            return;
-                        }
-                    };
+                // Keep encoder ids monotonic across capture-pipeline restarts
+                // as well as profile switches so the viewer's reassembler and
+                // decoder handoff never see an id reset mid-session.
+                let next_id = Arc::new(AtomicU32::new(0));
+                let mut session = match CaptureSession::new_with_next_id(
+                    &display,
+                    &active_profile,
+                    Arc::clone(&output),
+                    Arc::clone(&next_id),
+                ) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(format!("{error:#}")));
+                        return;
+                    }
+                };
                 let metadata = CaptureMetadata {
                     display_name: display.name.clone(),
                     native_size: session.native_size(),
@@ -331,10 +375,10 @@ impl CaptureThread {
                             match receiver.try_recv() {
                                 Ok(CaptureCommand::SetProfile { profile, reply }) => {
                                     match session.set_profile(profile) {
-                                        Ok(()) => {
+                                        Ok(first_frame_id) => {
                                             active_profile = profile;
                                             *thread_error.lock().unwrap() = None;
-                                            let _ = reply.send(Ok(()));
+                                            let _ = reply.send(Ok(first_frame_id));
                                         }
                                         Err(error) => {
                                             let message = format!("{error:#}");
@@ -390,7 +434,12 @@ impl CaptureThread {
                         if thread_stop.load(Ordering::Relaxed) {
                             break 'capture;
                         }
-                        match CaptureSession::new(&display, &active_profile, Arc::clone(&output)) {
+                        match CaptureSession::new_with_next_id(
+                            &display,
+                            &active_profile,
+                            Arc::clone(&output),
+                            Arc::clone(&next_id),
+                        ) {
                             Ok(next) => {
                                 session = next;
                                 *thread_error.lock().unwrap() = None;
@@ -424,7 +473,7 @@ impl CaptureThread {
         &self.metadata
     }
 
-    pub fn set_profile(&self, profile: VideoProfile) -> Result<(), String> {
+    pub fn set_profile(&self, profile: VideoProfile) -> Result<Option<u32>, String> {
         request_profile(&self.commands, profile)
     }
 
@@ -439,7 +488,7 @@ impl CaptureThread {
 
     pub fn profile_callback(
         &self,
-    ) -> Arc<dyn Fn(VideoProfile) -> Result<(), String> + Send + Sync> {
+    ) -> Arc<dyn Fn(VideoProfile) -> Result<Option<u32>, String> + Send + Sync> {
         let commands = self.commands.clone();
         Arc::new(move |profile| request_profile(&commands, profile))
     }
@@ -456,7 +505,10 @@ impl CaptureThread {
     }
 }
 
-fn request_profile(commands: &Sender<CaptureCommand>, profile: VideoProfile) -> Result<(), String> {
+fn request_profile(
+    commands: &Sender<CaptureCommand>,
+    profile: VideoProfile,
+) -> Result<Option<u32>, String> {
     let (reply, receiver) = mpsc::sync_channel(1);
     commands
         .send(CaptureCommand::SetProfile { profile, reply })
@@ -553,6 +605,19 @@ impl DisplaySession {
         };
         self.draw_decoded(&decoded)?;
         Ok(true)
+    }
+
+    /// Rebuilds only the H.264 decoder for a negotiated stream-size change.
+    /// The existing D3D11 device and swap chain are kept, so switching quality
+    /// does not tear down the video window or present a black frame.
+    pub fn reconfigure(&mut self, width: u32, height: u32, fps: u32) -> Result<()> {
+        let decoder = Decoder::new(&self.renderer.device, false, width, height, fps)
+            .context("create replacement hardware H.264 decoder")?;
+        self.decoder = decoder;
+        self.width = width;
+        self.height = height;
+        self.fps = fps;
+        Ok(())
     }
 
     /// Drops reference pictures queued in the decoder after a gap.
