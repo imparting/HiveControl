@@ -90,6 +90,7 @@ pub enum ConsoleEvent {
         session: SessionId,
         status: SinkStatus,
     },
+    VideoProfileChanged(Option<VideoProfile>),
     Alignment {
         width: u16,
         height: u16,
@@ -408,7 +409,10 @@ async fn handle_command(
         }
         ConsoleCommand::SetVideoProfile(profile) => {
             match pool.set_video_profile_override(profile).await {
-                Ok(()) => emit_policy(pool, events, notify),
+                Ok(()) => {
+                    send_event(events, notify, ConsoleEvent::VideoProfileChanged(profile));
+                    emit_policy(pool, events, notify);
+                }
                 Err(error) => send_event(events, notify, ConsoleEvent::Error(error.to_string())),
             }
         }

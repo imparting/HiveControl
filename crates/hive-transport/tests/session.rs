@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hive_protocol::control::ControlReject;
 use hive_protocol::input::{InputEvent, MouseButton};
@@ -667,7 +667,7 @@ async fn repeated_udp_hello_does_not_force_periodic_keyframes() {
             Arc::new(move || {
                 requests_for_callback.fetch_add(1, Ordering::SeqCst);
             }),
-            Arc::new(|_| {}),
+            Arc::new(|_| Ok(())),
         )),
         sink_control: None,
         display_control: None,
@@ -717,7 +717,7 @@ async fn viewer_can_request_one_immediate_keyframe() {
             Arc::new(move || {
                 requests_for_callback.fetch_add(1, Ordering::SeqCst);
             }),
-            Arc::new(|_| {}),
+            Arc::new(|_| Ok(())),
         )),
         sink_control: None,
         display_control: None,
@@ -741,5 +741,86 @@ async fn viewer_can_request_one_immediate_keyframe() {
     client.request_keyframe().await.unwrap();
     assert_eq!(requests.load(Ordering::SeqCst), before + 1);
     drop(client);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_profile_response_waits_until_capture_applies_the_profile() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (video_tx, _) = tokio::sync::broadcast::channel(4);
+    let applied = Arc::new(AtomicBool::new(false));
+    let applied_for_callback = Arc::clone(&applied);
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x9921),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        display: display(1920, 1080),
+        video_source: Some(AgentVideoSource::with_callbacks(
+            video_tx,
+            Arc::new(|| {}),
+            Arc::new(move |_| {
+                std::thread::sleep(Duration::from_millis(80));
+                applied_for_callback.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        )),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = tokio::spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    let mut client = AgentClient::connect(address, "secret").await.unwrap();
+    let started = Instant::now();
+    client.set_video_profile(VideoProfile::hd()).await.unwrap();
+    assert!(applied.load(Ordering::SeqCst));
+    assert!(started.elapsed() >= Duration::from_millis(60));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_profile_failure_is_reported_instead_of_claiming_success() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (video_tx, _) = tokio::sync::broadcast::channel(4);
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x9922),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        display: display(1920, 1080),
+        video_source: Some(AgentVideoSource::with_callbacks(
+            video_tx,
+            Arc::new(|| {}),
+            Arc::new(|_| Err("encoder rejected replacement profile".into())),
+        )),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = tokio::spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    let mut client = AgentClient::connect(address, "secret").await.unwrap();
+    let error = client
+        .set_video_profile(VideoProfile::full_hd())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ClientError::Server { ref code, ref message }
+                if code == "video_profile_failed"
+                    && message.contains("encoder rejected replacement profile")
+        ),
+        "unexpected profile error: {error:?}"
+    );
     server.abort();
 }

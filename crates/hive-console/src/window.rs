@@ -43,6 +43,8 @@ const WINDOW_CLASS: windows::core::PCWSTR = w!("HiveControlConsole");
 const TILE_CLASS: windows::core::PCWSTR = w!("HiveControlVideoTile");
 const CONNECT_DIALOG_CLASS: windows::core::PCWSTR = w!("HiveControlConnectDialog");
 const STATUS_CLASS: windows::core::PCWSTR = w!("HiveControlTileStatus");
+const STATUS_BACKGROUND_KEY: COLORREF = COLORREF(0);
+const STATUS_SHADOW_COLOR: COLORREF = COLORREF(0x0020_2020);
 const WM_APP_BACKEND: u32 = WM_APP + 1;
 const WM_APP_FOCUS_TILE: u32 = WM_APP + 2;
 const WM_APP_CONNECT_SUBMIT: u32 = WM_APP + 3;
@@ -121,6 +123,7 @@ pub struct ConsoleState {
     alignment_notice: Option<String>,
     occupied_request: Option<ConnectRequest>,
     connect_dialog: Option<HWND>,
+    video_profile_override: Option<VideoProfile>,
     relative_mouse: bool,
     mouse_buttons: u8,
     captured_tile: Option<HWND>,
@@ -212,13 +215,16 @@ pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
         alignment_notice: None,
         occupied_request: None,
         connect_dialog: None,
+        video_profile_override: None,
         relative_mouse: false,
         mouse_buttons: 0,
         captured_tile: None,
         last_pointer: None,
     });
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        let state_ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        (*state_ptr).refresh_quality_menu();
         let _ = PostMessageW(hwnd, WM_APP_BACKEND, WPARAM(0), LPARAM(0));
         SetTimer(hwnd, TIMER_INPUT, 5, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -353,10 +359,10 @@ fn install_menu(hwnd: HWND) -> Result<()> {
         for (id, label) in [
             (ID_VIDEO_AUTO, "自动（按会话数）"),
             (ID_VIDEO_SMOOTH, "流畅优先 · 1080p · 30 fps · 3 Mbit/s"),
-            (ID_VIDEO_NATIVE, "原生 / 4K · 最高 144 fps"),
-            (ID_VIDEO_QHD, "2K · 最高 120 fps"),
-            (ID_VIDEO_FHD, "1080p · 最高 60 fps"),
-            (ID_VIDEO_HD, "720p · 最高 60 fps"),
+            (ID_VIDEO_NATIVE, "原画 · 原生分辨率 · 最高 144 fps"),
+            (ID_VIDEO_QHD, "2K 超清 · 最高 120 fps"),
+            (ID_VIDEO_FHD, "1080p 高清 · 最高 60 fps"),
+            (ID_VIDEO_HD, "720p 高清 · 最高 60 fps"),
             (ID_VIDEO_PREVIEW, "流畅预览 · 960×540 · 30 fps"),
         ] {
             AppendMenuW(quality, MF_STRING, id, &HSTRING::from(label))?;
@@ -494,6 +500,11 @@ impl ConsoleState {
                     self.refresh_tile_status(session);
                     self.update_title();
                 }
+                ConsoleEvent::VideoProfileChanged(profile) => {
+                    self.video_profile_override = profile;
+                    self.refresh_quality_menu();
+                    self.update_title();
+                }
                 ConsoleEvent::Error(error) => {
                     self.last_error = Some(error);
                     self.update_title();
@@ -534,7 +545,7 @@ impl ConsoleState {
         };
         let status_hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE,
+                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                 STATUS_CLASS,
                 &HSTRING::from(info.label.clone()),
                 WS_CHILD | WS_VISIBLE,
@@ -559,6 +570,21 @@ impl ConsoleState {
             self.update_title();
             return;
         };
+        let transparent = unsafe {
+            SetLayeredWindowAttributes(status_hwnd, STATUS_BACKGROUND_KEY, 0, LWA_COLORKEY)
+        };
+        if let Err(error) = transparent {
+            unsafe {
+                let _ = DestroyWindow(status_hwnd);
+                let _ = DestroyWindow(hwnd);
+            }
+            self.last_error = Some(format!(
+                "make tile status overlay transparent for {}: {error}",
+                info.label
+            ));
+            self.update_title();
+            return;
+        }
         unsafe {
             let font = GetStockObject(DEFAULT_GUI_FONT);
             SendMessageW(status_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
@@ -611,8 +637,10 @@ impl ConsoleState {
         if changed {
             // Profile/resolution changes rebuild the encoder and decoder.
             // Recreate the renderer so the swap chain and decoder always match
-            // the newly negotiated stream size.
+            // the newly negotiated stream size, and clear stale metrics from
+            // the old stream until the new one publishes its first second.
             tile.renderer = None;
+            tile.metrics = Arc::new(Mutex::new(VideoMetrics::default()));
         }
         self.refresh_tile_status(session);
         self.layout_tiles();
@@ -1202,6 +1230,32 @@ impl ConsoleState {
         }
     }
 
+    fn refresh_quality_menu(&self) {
+        let selected = match self.video_profile_override {
+            None => ID_VIDEO_AUTO,
+            Some(profile) if profile == VideoProfile::smooth() => ID_VIDEO_SMOOTH,
+            Some(profile) if profile == VideoProfile::native() => ID_VIDEO_NATIVE,
+            Some(profile) if profile == VideoProfile::qhd() => ID_VIDEO_QHD,
+            Some(profile) if profile == VideoProfile::full_hd() => ID_VIDEO_FHD,
+            Some(profile) if profile == VideoProfile::hd() => ID_VIDEO_HD,
+            Some(profile) if profile == VideoProfile::grid9() => ID_VIDEO_PREVIEW,
+            Some(_) => ID_VIDEO_AUTO,
+        };
+        unsafe {
+            let menu = GetMenu(self.hwnd);
+            let quality = GetSubMenu(menu, 1);
+            if !quality.0.is_null() {
+                let _ = CheckMenuRadioItem(
+                    quality,
+                    ID_VIDEO_AUTO as u32,
+                    ID_VIDEO_PREVIEW as u32,
+                    selected as u32,
+                    MF_BYCOMMAND.0,
+                );
+            }
+        }
+    }
+
     fn update_title(&self) {
         let focus = self
             .focused
@@ -1209,6 +1263,7 @@ impl ConsoleState {
             .map(|tile| tile.info.label.as_str())
             .unwrap_or("无焦点");
         let status = self.last_error.as_deref().unwrap_or("就绪");
+        let quality = video_quality_name(self.video_profile_override);
         let group = self
             .current_group
             .and_then(|current| self.groups.iter().find(|group| group.id == current))
@@ -1239,8 +1294,9 @@ impl ConsoleState {
             })
             .unwrap_or_else(|| "未知".to_owned());
         let title = format!(
-            "HiveControl 控制台 — {} — {} — 分组:{} — Sink:{} — {}",
+            "HiveControl 控制台 — {} — 画质:{} — {} — 分组:{} — Sink:{} — {}",
             mode_name(self.mode),
+            quality,
             focus,
             group,
             sink,
@@ -1930,21 +1986,27 @@ unsafe extern "system" fn tile_status_wndproc(
             let hdc = BeginPaint(hwnd, &mut paint);
             let mut rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut rect);
+            // The black fill is the layered color key: it disappears over the
+            // video sibling, leaving only the metrics text and its thin shadow.
             let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
             let previous_font = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
             let _ = FillRect(hdc, &rect, brush);
             let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, COLORREF(0x00ff_ffff));
             let mut text: Vec<u16> = window_text(hwnd).encode_utf16().collect();
             let mut text_rect = rect;
             text_rect.left += 8;
             text_rect.right -= 8;
-            let _ = DrawTextW(
-                hdc,
-                &mut text,
-                &mut text_rect,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+            let mut shadow_rect = text_rect;
+            shadow_rect.left += 1;
+            shadow_rect.right += 1;
+            shadow_rect.top += 1;
+            shadow_rect.bottom += 1;
+            let mut shadow: Vec<u16> = text.clone();
+            let format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+            let _ = SetTextColor(hdc, STATUS_SHADOW_COLOR);
+            let _ = DrawTextW(hdc, &mut shadow, &mut shadow_rect, format);
+            let _ = SetTextColor(hdc, COLORREF(0x00ff_ffff));
+            let _ = DrawTextW(hdc, &mut text, &mut text_rect, format);
             let _ = SelectObject(hdc, previous_font);
             let _ = EndPaint(hwnd, &paint);
             LRESULT(0)
@@ -2060,6 +2122,19 @@ fn mouse_button_bit(button: hive_protocol::input::MouseButton) -> u8 {
         hive_protocol::input::MouseButton::Middle => 4,
         hive_protocol::input::MouseButton::X1 => 8,
         hive_protocol::input::MouseButton::X2 => 16,
+    }
+}
+
+fn video_quality_name(profile: Option<VideoProfile>) -> &'static str {
+    match profile {
+        None => "自动",
+        Some(profile) if profile == VideoProfile::smooth() => "流畅",
+        Some(profile) if profile == VideoProfile::native() => "原画",
+        Some(profile) if profile == VideoProfile::qhd() => "2K 超清",
+        Some(profile) if profile == VideoProfile::full_hd() => "1080p 高清",
+        Some(profile) if profile == VideoProfile::hd() => "720p 高清",
+        Some(profile) if profile == VideoProfile::grid9() => "流畅预览",
+        Some(_) => "自定义",
     }
 }
 

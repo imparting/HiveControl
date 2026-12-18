@@ -314,6 +314,46 @@ async fn pool_grows_layout_and_rebalances_profiles_as_agents_join_and_leave() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display() {
+    let a1 = agent(1, display(1774, 996)).await;
+    let mut pool = HostPool::new();
+    let session = pool
+        .connect("small".into(), a1.address, "secret")
+        .await
+        .unwrap();
+    let auto = pool.negotiated_video(session).unwrap();
+    assert_eq!(
+        (auto.width, auto.height, auto.fps, auto.max_kbps),
+        (1774, 996, 30, 3_000)
+    );
+
+    for (profile, expected) in [
+        (VideoProfile::hd(), (1280, 720, 60, 4_423)),
+        (VideoProfile::full_hd(), (1774, 996, 60, 8_481)),
+        (VideoProfile::qhd(), (1774, 996, 60, 15_902)),
+        (VideoProfile::native(), (1774, 996, 60, 31_804)),
+    ] {
+        pool.set_video_profile_override(Some(profile))
+            .await
+            .unwrap();
+        let video = pool.negotiated_video(session).unwrap();
+        assert_eq!(
+            (video.width, video.height, video.fps, video.max_kbps),
+            expected,
+            "profile {profile:?} did not change the negotiated stream"
+        );
+    }
+
+    pool.set_video_profile_override(None).await.unwrap();
+    let auto = pool.negotiated_video(session).unwrap();
+    assert_eq!(
+        (auto.width, auto.height, auto.fps, auto.max_kbps),
+        (1774, 996, 30, 3_000)
+    );
+    a1.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn zoom_reconfigures_only_the_selected_stream() {
     let a1 = agent(1, display(1920, 1080)).await;
     let a2 = agent(2, display(1920, 1080)).await;

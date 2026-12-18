@@ -494,8 +494,19 @@ impl HostPool {
         &mut self,
         profile: Option<VideoProfile>,
     ) -> Result<(), PoolError> {
+        let previous = self.video_profile_override;
         self.video_profile_override = profile;
-        self.sync_video_profiles().await
+        match self.sync_video_profiles().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Keep the Host's explicit selection consistent with what was
+                // actually acknowledged by the Agent(s). Best-effort restore
+                // streams already switched before a later session failed.
+                self.video_profile_override = previous;
+                let _ = self.sync_video_profiles().await;
+                Err(error)
+            }
+        }
     }
 
     fn desired_video_profile(

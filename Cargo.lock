@@ -3330,6 +3330,7 @@ name = "hive-console"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "hive-clipboard",
  "hive-input",
  "hive-media",

@@ -18,7 +18,8 @@ fn default_profiles_match_the_locked_performance_baseline() {
             max_width: 3840,
             max_height: 2160,
             max_fps: 144,
-            max_kbps: 120_000
+            max_kbps: 120_000,
+            bpp_hundredths: 15
         }
     );
     assert_eq!(
@@ -27,7 +28,8 @@ fn default_profiles_match_the_locked_performance_baseline() {
             max_width: 1280,
             max_height: 720,
             max_fps: 60,
-            max_kbps: 24_000
+            max_kbps: 24_000,
+            bpp_hundredths: 15
         }
     );
     assert_eq!(
@@ -36,7 +38,8 @@ fn default_profiles_match_the_locked_performance_baseline() {
             max_width: 960,
             max_height: 540,
             max_fps: 30,
-            max_kbps: 8_000
+            max_kbps: 8_000,
+            bpp_hundredths: 4
         }
     );
     assert_eq!(
@@ -45,7 +48,8 @@ fn default_profiles_match_the_locked_performance_baseline() {
             max_width: 1920,
             max_height: 1080,
             max_fps: 30,
-            max_kbps: 3_000
+            max_kbps: 3_000,
+            bpp_hundredths: 4
         }
     );
     assert_eq!(
@@ -54,7 +58,8 @@ fn default_profiles_match_the_locked_performance_baseline() {
             max_width: 1280,
             max_height: 720,
             max_fps: 30,
-            max_kbps: 3_000
+            max_kbps: 3_000,
+            bpp_hundredths: 4
         }
     );
     assert_eq!(
@@ -63,7 +68,8 @@ fn default_profiles_match_the_locked_performance_baseline() {
             max_width: 960,
             max_height: 540,
             max_fps: 30,
-            max_kbps: 2_000
+            max_kbps: 2_000,
+            bpp_hundredths: 4
         }
     );
 }
@@ -142,10 +148,33 @@ fn low_refresh_and_odd_source_sizes_are_handled_without_exceeding_caps() {
                 max_width: 640,
                 max_height: 360,
                 max_fps: 0,
-                max_kbps: 1000
+                max_kbps: 1000,
+                bpp_hundredths: 15
             },
             &display(1920, 1080, 60),
         ),
         Err(VideoError::InvalidProfile)
+    );
+}
+
+#[test]
+fn manual_quality_profiles_stay_distinct_on_a_sub_1080p_display() {
+    let small = display(1774, 996, 60);
+    let fhd = negotiate(&VideoProfile::full_hd(), &small).unwrap();
+    let qhd = negotiate(&VideoProfile::qhd(), &small).unwrap();
+    let native = negotiate(&VideoProfile::native(), &small).unwrap();
+
+    assert_eq!((fhd.width, fhd.height, fhd.fps), (1774, 996, 60));
+    assert_eq!((qhd.width, qhd.height, qhd.fps), (1774, 996, 60));
+    assert_eq!((native.width, native.height, native.fps), (1774, 996, 60));
+    assert_eq!(
+        (fhd.max_kbps, qhd.max_kbps, native.max_kbps),
+        (8_481, 15_902, 31_804)
+    );
+
+    let hd = negotiate(&VideoProfile::hd(), &small).unwrap();
+    assert_eq!(
+        (hd.width, hd.height, hd.fps, hd.max_kbps),
+        (1280, 720, 60, 4_423)
     );
 }

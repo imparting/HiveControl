@@ -272,8 +272,14 @@ pub struct CaptureMetadata {
 }
 
 enum CaptureCommand {
-    SetProfile(VideoProfile),
-    SetRate { fps: u32, kbps: u32 },
+    SetProfile {
+        profile: VideoProfile,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    SetRate {
+        fps: u32,
+        kbps: u32,
+    },
 }
 
 pub struct CaptureThread {
@@ -323,14 +329,24 @@ impl CaptureThread {
                     while !thread_stop.load(Ordering::Relaxed) {
                         loop {
                             match receiver.try_recv() {
-                                Ok(CaptureCommand::SetProfile(next)) => {
-                                    match session.set_profile(next) {
-                                        Ok(()) => active_profile = next,
+                                Ok(CaptureCommand::SetProfile { profile, reply }) => {
+                                    match session.set_profile(profile) {
+                                        Ok(()) => {
+                                            active_profile = profile;
+                                            *thread_error.lock().unwrap() = None;
+                                            let _ = reply.send(Ok(()));
+                                        }
                                         Err(error) => {
-                                            *thread_error.lock().unwrap() =
-                                                Some(format!("{error:#}"));
-                                            restart = true;
-                                            break;
+                                            let message = format!("{error:#}");
+                                            *thread_error.lock().unwrap() = Some(message.clone());
+                                            crate::log(format!(
+                                                "profile switch failed; keeping previous encoder: {message}"
+                                            ));
+                                            // CaptureSession::set_profile builds the replacement
+                                            // before replacing the old encoder, so a failure leaves
+                                            // the current stream healthy. Report it instead of
+                                            // silently reconnecting with the old profile.
+                                            let _ = reply.send(Err(message));
                                         }
                                     }
                                 }
@@ -408,8 +424,8 @@ impl CaptureThread {
         &self.metadata
     }
 
-    pub fn set_profile(&self, profile: VideoProfile) {
-        let _ = self.commands.send(CaptureCommand::SetProfile(profile));
+    pub fn set_profile(&self, profile: VideoProfile) -> Result<(), String> {
+        request_profile(&self.commands, profile)
     }
 
     pub fn request_keyframe(&self) {
@@ -421,11 +437,11 @@ impl CaptureThread {
         Arc::new(move || keyframe.store(true, Ordering::Release))
     }
 
-    pub fn profile_callback(&self) -> Arc<dyn Fn(VideoProfile) + Send + Sync> {
+    pub fn profile_callback(
+        &self,
+    ) -> Arc<dyn Fn(VideoProfile) -> Result<(), String> + Send + Sync> {
         let commands = self.commands.clone();
-        Arc::new(move |profile| {
-            let _ = commands.send(CaptureCommand::SetProfile(profile));
-        })
+        Arc::new(move |profile| request_profile(&commands, profile))
     }
 
     pub fn rate_callback(&self) -> Arc<dyn Fn(u32, u32) + Send + Sync> {
@@ -438,6 +454,16 @@ impl CaptureThread {
     pub fn error(&self) -> Option<String> {
         self.last_error.lock().unwrap().clone()
     }
+}
+
+fn request_profile(commands: &Sender<CaptureCommand>, profile: VideoProfile) -> Result<(), String> {
+    let (reply, receiver) = mpsc::sync_channel(1);
+    commands
+        .send(CaptureCommand::SetProfile { profile, reply })
+        .map_err(|_| "capture thread stopped".to_owned())?;
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "capture thread did not confirm the profile change".to_owned())?
 }
 
 impl Drop for CaptureThread {

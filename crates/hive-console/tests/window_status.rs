@@ -10,10 +10,12 @@ use hive_video::EncodedVideoFrame;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    PostMessageW, GW_CHILD, GW_HWNDNEXT, WM_CLOSE, WM_COMMAND,
+    FindWindowExW, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, PostMessageW, GWL_EXSTYLE, GW_CHILD, GW_HWNDNEXT,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, WM_CLOSE, WM_COMMAND, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
 };
 
 struct CloseGuard(HWND);
@@ -71,6 +73,35 @@ fn wait_for_child(parent: HWND, class: PCWSTR, timeout: Duration) -> Option<HWND
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+fn assert_status_overlay_is_transparent(badge: HWND) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let ex_style = unsafe { GetWindowLongPtrW(badge, GWL_EXSTYLE) } as u32;
+        if ex_style & WS_EX_LAYERED.0 != 0 && ex_style & WS_EX_TRANSPARENT.0 != 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "status overlay styles were not applied: ex_style={ex_style:#x}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut key = COLORREF(0);
+    let mut alpha = 0u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    unsafe {
+        GetLayeredWindowAttributes(
+            badge,
+            Some(&mut key as *mut _),
+            Some(&mut alpha as *mut _),
+            Some(&mut flags as *mut _),
+        )
+        .expect("status overlay layered attributes");
+    }
+    assert_eq!(key, COLORREF(0));
+    assert_ne!(flags.0 & LWA_COLORKEY.0, 0);
 }
 
 fn sibling_z_index(parent: HWND, target: HWND) -> Option<usize> {
@@ -157,7 +188,13 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
     assert!(!tile.0.is_null());
 
     let badge = wait_for_child(main, w!("HiveControlTileStatus"), Duration::from_secs(5))
-        .expect("tile status badge was not created");
+        .unwrap_or_else(|| {
+            panic!(
+                "tile status badge was not created; main title={:?}",
+                window_text(main)
+            )
+        });
+    assert_status_overlay_is_transparent(badge);
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         let text = window_text(badge);
@@ -210,6 +247,29 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         badge_index < tile_index,
         "tile status badge must remain above the video tile after refreshes (badge={badge_index}, tile={tile_index})"
     );
+
+    // Exercise the real menu command path: Quality > 720p High (ID 6105).
+    // The Host must acknowledge the Agent's negotiated 1280x720@60 stream,
+    // update the HUD, check the selected menu item, and show it in the title.
+    unsafe {
+        let _ = PostMessageW(main, WM_COMMAND, WPARAM(6105), LPARAM(0));
+    }
+    let quality_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let title = window_text(main);
+        let badge_text = window_text(badge);
+        if title.contains("画质:720p 高清")
+            && badge_text.contains("1280×720")
+            && badge_text.contains("60 fps")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < quality_deadline,
+            "quality selection did not update the HUD and title: title={title:?}, badge={badge_text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     unsafe {
         let _ = PostMessageW(main, WM_COMMAND, WPARAM(7002), LPARAM(0));

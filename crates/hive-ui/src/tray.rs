@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IsIconic, LoadImageW, PostMessageW,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsIconic, LoadImageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
     ShowWindow, TrackPopupMenu, TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
     ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, SC_MINIMIZE,
@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const APP_ICON_RESOURCE_ID: usize = 1;
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_WINDOW_CLASS: PCWSTR = w!("HiveControlTrayWindow");
+const ACTIVATE_MESSAGE_NAME: PCWSTR = w!("HiveControl.UI.ShowMainWindow");
 const MAIN_WINDOW_SUBCLASS_ID: usize = 0x4843;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const MENU_SHOW: u32 = 1;
@@ -36,6 +37,7 @@ const MENU_EXIT: u32 = 2;
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+static ACTIVATE_REQUEST_MESSAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Owns the native Windows notification-area icon and hidden message window.
 pub struct TrayIcon {
@@ -248,6 +250,20 @@ unsafe fn load_app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
     .unwrap_or_default()
 }
 
+pub(crate) fn activate_existing_instance() -> bool {
+    let message = unsafe { RegisterWindowMessageW(ACTIVATE_MESSAGE_NAME) };
+    if message == 0 {
+        return false;
+    }
+    let Ok(tray_window) = (unsafe { FindWindowW(TRAY_WINDOW_CLASS, PCWSTR::null()) }) else {
+        return false;
+    };
+    if tray_window.0.is_null() {
+        return false;
+    }
+    unsafe { PostMessageW(tray_window, message, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
 fn create_tray_window() -> anyhow::Result<HWND> {
     unsafe {
         let module = GetModuleHandleW(None)?;
@@ -266,6 +282,8 @@ fn create_tray_window() -> anyhow::Result<HWND> {
 
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED_MESSAGE.store(taskbar_created, Ordering::SeqCst);
+        let activate = RegisterWindowMessageW(ACTIVATE_MESSAGE_NAME);
+        ACTIVATE_REQUEST_MESSAGE.store(activate, Ordering::SeqCst);
 
         let tray_window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -368,6 +386,10 @@ unsafe extern "system" fn tray_window_proc(
         WM_DESTROY => {
             remove_tray_icon(window);
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ if message != 0 && message == ACTIVATE_REQUEST_MESSAGE.load(Ordering::SeqCst) => {
+            show_main_window();
             LRESULT(0)
         }
         _ if message != 0 && message == TASKBAR_CREATED_MESSAGE.load(Ordering::SeqCst) => {

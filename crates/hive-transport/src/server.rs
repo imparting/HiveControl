@@ -39,7 +39,7 @@ pub struct VideoRateTargets {
 pub struct AgentVideoSource {
     pub frames: broadcast::Sender<EncodedVideoFrame>,
     pub request_keyframe: Arc<dyn Fn() + Send + Sync>,
-    pub set_profile: Arc<dyn Fn(VideoProfile) + Send + Sync>,
+    pub set_profile: Arc<dyn Fn(VideoProfile) -> Result<(), String> + Send + Sync>,
     pub set_rate: Arc<dyn Fn(u32, u32) + Send + Sync>,
     rate_targets: Arc<Mutex<VideoRateTargets>>,
 }
@@ -49,7 +49,7 @@ impl AgentVideoSource {
         Self {
             frames,
             request_keyframe: Arc::new(|| {}),
-            set_profile: Arc::new(|_| {}),
+            set_profile: Arc::new(|_| Ok(())),
             set_rate: Arc::new(|_, _| {}),
             rate_targets: Arc::new(Mutex::new(VideoRateTargets {
                 fps: 30,
@@ -61,7 +61,7 @@ impl AgentVideoSource {
     pub fn with_callbacks(
         frames: broadcast::Sender<EncodedVideoFrame>,
         request_keyframe: Arc<dyn Fn() + Send + Sync>,
-        set_profile: Arc<dyn Fn(VideoProfile) + Send + Sync>,
+        set_profile: Arc<dyn Fn(VideoProfile) -> Result<(), String> + Send + Sync>,
     ) -> Self {
         Self {
             frames,
@@ -1385,23 +1385,61 @@ async fn active_loop(
                             .unwrap_or(config.display);
                         match negotiate(&profile, &display) {
                             Ok(negotiated) => {
-                                if let Some(source) = &config.video_source {
-                                    (source.set_profile)(profile);
-                                    source.set_rate_targets(
-                                        negotiated.fps as u32,
-                                        negotiated.max_kbps,
-                                    );
+                                // Wait until the capture thread has actually rebuilt its
+                                // encoder before acknowledging the profile. Fire-and-forget
+                                // acknowledgment let failures silently restart with the old
+                                // profile while the Host HUD claimed the new one was active.
+                                let applied = if let Some(source) = &config.video_source {
+                                    let set_profile = Arc::clone(&source.set_profile);
+                                    tokio::task::spawn_blocking(move || set_profile(profile))
+                                        .await
+                                        .unwrap_or_else(|error| {
+                                            Err(format!("video profile worker failed: {error}"))
+                                        })
+                                } else {
+                                    Ok(())
+                                };
+                                match applied {
+                                    Ok(()) => {
+                                        if let Some(source) = &config.video_source {
+                                            source.set_rate_targets(
+                                                negotiated.fps as u32,
+                                                negotiated.max_kbps,
+                                            );
+                                        }
+                                        agent_log(
+                                            config,
+                                            "info",
+                                            "video_profile",
+                                            &format!("applied {profile:?} -> {negotiated:?}"),
+                                        );
+                                        sender
+                                            .send_control(
+                                                control.request_id,
+                                                ControlMessage::VideoProfileApplied {
+                                                    lease_epoch: epoch.0,
+                                                    profile,
+                                                    negotiated,
+                                                },
+                                            )
+                                            .await?;
+                                    }
+                                    Err(error) => {
+                                        agent_log(
+                                            config,
+                                            "error",
+                                            "video_profile_failed",
+                                            &format!("{profile:?}: {error}"),
+                                        );
+                                        sender
+                                            .send_error(
+                                                control.request_id,
+                                                "video_profile_failed",
+                                                &error,
+                                            )
+                                            .await?;
+                                    }
                                 }
-                                sender
-                                    .send_control(
-                                        control.request_id,
-                                        ControlMessage::VideoProfileApplied {
-                                            lease_epoch: epoch.0,
-                                            profile,
-                                            negotiated,
-                                        },
-                                    )
-                                    .await?;
                             }
                             Err(error) => {
                                 sender

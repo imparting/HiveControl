@@ -10,12 +10,20 @@ pub struct DisplayMode {
     pub primary: bool,
 }
 
+/// Bits per pixel per frame in hundredths. The default preserves the
+/// original Ultra (0.15 bpp) profile for peers that do not send this field.
+const fn default_bpp_hundredths() -> u16 {
+    15
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoProfile {
     pub max_width: u16,
     pub max_height: u16,
     pub max_fps: u16,
     pub max_kbps: u32,
+    #[serde(default = "default_bpp_hundredths")]
+    pub bpp_hundredths: u16,
 }
 
 impl VideoProfile {
@@ -26,6 +34,7 @@ impl VideoProfile {
             max_height: 2160,
             max_fps: 144,
             max_kbps: 120_000,
+            bpp_hundredths: 15,
         }
     }
 
@@ -39,6 +48,7 @@ impl VideoProfile {
             max_height: 1080,
             max_fps: 30,
             max_kbps: 3_000,
+            bpp_hundredths: 4,
         }
     }
 
@@ -49,6 +59,7 @@ impl VideoProfile {
             max_height: 720,
             max_fps: 60,
             max_kbps: 24_000,
+            bpp_hundredths: 15,
         }
     }
 
@@ -59,6 +70,7 @@ impl VideoProfile {
             max_height: 540,
             max_fps: 30,
             max_kbps: 8_000,
+            bpp_hundredths: 4,
         }
     }
 
@@ -70,6 +82,7 @@ impl VideoProfile {
             max_height: 720,
             max_fps: 30,
             max_kbps: 3_000,
+            bpp_hundredths: 4,
         }
     }
 
@@ -81,37 +94,52 @@ impl VideoProfile {
             max_height: 540,
             max_fps: 30,
             max_kbps: 2_000,
+            bpp_hundredths: 4,
         }
     }
 
+    /// Manual "Original" profile: native resolution/refresh with uulan's
+    /// near-lossless 0.30 bpp screen-content target.
     pub const fn native() -> Self {
-        Self::solo()
+        Self {
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 144,
+            max_kbps: 120_000,
+            bpp_hundredths: 30,
+        }
     }
 
+    /// Manual "2K Ultra" profile (0.15 bpp).
     pub const fn qhd() -> Self {
         Self {
             max_width: 2560,
             max_height: 1440,
             max_fps: 120,
             max_kbps: 80_000,
+            bpp_hundredths: 15,
         }
     }
 
+    /// Manual "1080p High" profile (0.08 bpp).
     pub const fn full_hd() -> Self {
         Self {
             max_width: 1920,
             max_height: 1080,
             max_fps: 60,
             max_kbps: 20_000,
+            bpp_hundredths: 8,
         }
     }
 
+    /// Manual "720p High" profile (0.08 bpp).
     pub const fn hd() -> Self {
         Self {
             max_width: 1280,
             max_height: 720,
             max_fps: 60,
             max_kbps: 10_000,
+            bpp_hundredths: 8,
         }
     }
 }
@@ -140,6 +168,7 @@ pub fn negotiate(
         || profile.max_height < 2
         || profile.max_fps == 0
         || profile.max_kbps == 0
+        || profile.bpp_hundredths == 0
     {
         return Err(VideoError::InvalidProfile);
     }
@@ -170,19 +199,20 @@ pub fn negotiate(
         width,
         height,
         fps,
-        // uulan's default "Ultra" screen-content quality model: 0.15 bits per
-        // pixel per frame, a 3 Mbit/s floor, and the selected profile as a cap.
-        // This scales bitrate with resolution and refresh instead of forcing a
-        // large CBR target into a small or low-rate preview.
-        max_kbps: target_kbps(width, height, fps, profile.max_kbps),
+        // uulan's screen-content quality model: the selected profile's bits
+        // per pixel per frame, a 3 Mbit/s floor, and the profile cap. Scaling
+        // with resolution and refresh keeps low-rate previews light while
+        // letting manual quality presets differ even when the panel caps the
+        // negotiated resolution/refresh rate.
+        max_kbps: target_kbps(width, height, fps, profile.max_kbps, profile.bpp_hundredths),
     })
 }
 
-fn target_kbps(width: u16, height: u16, fps: u16, cap_kbps: u32) -> u32 {
+fn target_kbps(width: u16, height: u16, fps: u16, cap_kbps: u32, bpp_hundredths: u16) -> u32 {
     let pixels_per_second = u64::from(width) * u64::from(height) * u64::from(fps);
-    // 0.15 bpp = 3 / 20_000 when expressed in kbit/s.
-    let desired =
-        (pixels_per_second.saturating_mul(3) / 20_000).clamp(3_000, u64::from(cap_kbps).max(3_000));
+    // bpp/100 bits per pixel, converted to kbit/s: pixels/s * bpp100 / 100_000.
+    let desired = (pixels_per_second.saturating_mul(u64::from(bpp_hundredths)) / 100_000)
+        .clamp(3_000, u64::from(cap_kbps).max(3_000));
     desired.min(u64::from(cap_kbps)) as u32
 }
 
