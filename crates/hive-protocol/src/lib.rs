@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod frame;
 pub mod input;
 pub mod sink;
+pub mod timing;
 pub mod types;
 pub mod udp;
 pub mod video;

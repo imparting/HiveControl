@@ -104,6 +104,7 @@ pub struct WindowsSoftwareSink {
 
 impl WindowsSoftwareSink {
     pub fn new(rect: RECT) -> Self {
+        hive_protocol::timing::ensure_high_resolution_timer();
         let inner = Arc::new(SoftwareSinkInner {
             rect: Mutex::new(ScreenRect::from_rect(rect)),
             state: Mutex::new(State::default()),
@@ -286,8 +287,12 @@ impl InputSink for WindowsSoftwareSink {
         }
         {
             let mut motion = self.inner.motion.lock().unwrap();
+            let was_idle = !motion.has_motion();
             if motion.push(event) {
-                self.inner.motion_wake.notify_one();
+                drop(motion);
+                if was_idle {
+                    self.inner.motion_wake.notify_one();
+                }
                 return Ok(ApplyOutcome::Delivered);
             }
         }

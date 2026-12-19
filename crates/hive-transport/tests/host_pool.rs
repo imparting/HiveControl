@@ -279,6 +279,60 @@ async fn mouse_route_streams_motion_only_while_input_is_armed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sustained_mouse_stream_stays_coalesced_and_does_not_delay_the_newest_sample() {
+    use hive_protocol::input::InputEvent;
+    use std::time::{Duration, Instant};
+
+    let a1 = agent(1, display(1920, 1080)).await;
+    let route = MouseRoute::new();
+    let mut pool = HostPool::new().with_mouse_route(route.clone());
+    pool.connect("1".into(), a1.address, "secret")
+        .await
+        .unwrap();
+    pool.set_mode(InputMode::FocusSingle, TargetSelector::AllConnected)
+        .await
+        .unwrap();
+
+    let mut latest = InputEvent::MouseAbsolute { x: 0, y: 0 };
+    for step in 0..400u16 {
+        latest = InputEvent::MouseAbsolute {
+            x: step.wrapping_mul(257),
+            y: step.wrapping_mul(131),
+        };
+        assert!(route.send(&latest));
+        // Roughly the polling cadence of a high-rate gaming mouse.
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sent_at = Instant::now();
+    let deadline = sent_at + Duration::from_secs(2);
+    while !a1.sink.snapshot().applied.contains(&latest) {
+        assert!(
+            Instant::now() < deadline,
+            "the newest sample was delayed behind queued mouse events"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let tail_latency = sent_at.elapsed();
+    assert!(
+        tail_latency < Duration::from_millis(150),
+        "mouse route backlog delayed the newest sample by {tail_latency:?}"
+    );
+
+    let applied_absolute = a1
+        .sink
+        .snapshot()
+        .applied
+        .iter()
+        .filter(|event| matches!(event, InputEvent::MouseAbsolute { .. }))
+        .count();
+    assert!(
+        applied_absolute < 180,
+        "sustained motion was replayed as {applied_absolute} absolute events instead of coalescing"
+    );
+    a1.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pool_grows_layout_and_rebalances_profiles_as_agents_join_and_leave() {
     let a1 = agent(1, display(1920, 1080)).await;
     let a2 = agent(2, display(1920, 1080)).await;

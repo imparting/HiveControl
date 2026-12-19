@@ -157,11 +157,38 @@ struct ActivePeer {
     source_ip: IpAddr,
 }
 
+/// Keeps only the newest absolute pointer sample for the active UDP session.
+/// Reordered or duplicated mouse datagrams must not move the remote pointer
+/// backwards or accumulate latency after a network jitter spike.
+#[derive(Default)]
+struct AbsoluteSequenceGate {
+    token: u32,
+    last_sequence: u32,
+    active: bool,
+}
+
+impl AbsoluteSequenceGate {
+    fn accept(&mut self, token: u32, sequence: u32) -> bool {
+        if !self.active || self.token != token {
+            self.active = true;
+            self.token = token;
+            self.last_sequence = sequence;
+            return true;
+        }
+        if (sequence.wrapping_sub(self.last_sequence) as i32) <= 0 {
+            return false;
+        }
+        self.last_sequence = sequence;
+        true
+    }
+}
+
 struct AgentRuntime {
     coordinator: Mutex<Coordinator>,
     active: Mutex<Option<ActivePeer>>,
     role_guard: Mutex<Option<(LeaseEpoch, RoleGuard)>>,
     input_fenced: AtomicBool,
+    absolute_sequence: Mutex<AbsoluteSequenceGate>,
 }
 
 impl AgentRuntime {
@@ -171,6 +198,7 @@ impl AgentRuntime {
             active: Mutex::new(None),
             role_guard: Mutex::new(None),
             input_fenced: AtomicBool::new(false),
+            absolute_sequence: Mutex::new(AbsoluteSequenceGate::default()),
         }
     }
 
@@ -268,6 +296,13 @@ impl AgentRuntime {
         drop(active);
         self.update_role_epoch(old_epoch, new_epoch);
         old.map(|peer| peer.commands)
+    }
+
+    fn accept_absolute_sequence(&self, token: u32, sequence: u32) -> bool {
+        self.absolute_sequence
+            .lock()
+            .unwrap()
+            .accept(token, sequence)
     }
 
     fn udp_controller(&self, token: u32, source_ip: IpAddr) -> Option<(HostId, LeaseEpoch)> {
@@ -442,12 +477,12 @@ async fn handle_udp_datagram(
             let last_frame_id =
                 u32::from_le_bytes(packet.payload[..4].try_into().expect("four-byte payload"));
             if let Some(commands) = runtime.peer_sender(packet.token, source.ip()) {
-                let _ = commands
-                    .send(PeerCommand::UdpHello {
-                        address: source,
-                        last_frame_id,
-                    })
-                    .await;
+                // Realtime mouse input shares this UDP receive loop. A full
+                // bounded feedback channel must never stall pointer delivery.
+                let _ = commands.try_send(PeerCommand::UdpHello {
+                    address: source,
+                    last_frame_id,
+                });
             }
         }
         return;
@@ -455,7 +490,9 @@ async fn handle_udp_datagram(
     if packet.kind == U_NACK {
         if let Ok(nack) = decode_nack_datagram(&packet) {
             if let Some(commands) = runtime.peer_sender(packet.token, source.ip()) {
-                let _ = commands.send(PeerCommand::VideoNack(nack)).await;
+                // NACKs are advisory; dropping one under backpressure is better
+                // than blocking the loop that also receives mouse packets.
+                let _ = commands.try_send(PeerCommand::VideoNack(nack));
             }
         }
         return;
@@ -489,9 +526,14 @@ async fn handle_udp_datagram(
         }
         return;
     }
-    let Ok((_sequence, event)) = decode_udp_event(packet.kind, &packet.payload) else {
+    let Ok((sequence, event)) = decode_udp_event(packet.kind, &packet.payload) else {
         return;
     };
+    if matches!(event, InputEvent::MouseAbsolute { .. })
+        && !runtime.accept_absolute_sequence(packet.token, sequence)
+    {
+        return;
+    }
     let active = {
         let coordinator = runtime.coordinator.lock().unwrap();
         coordinator.is_controller(host_id, epoch)
@@ -1906,6 +1948,30 @@ fn new_udp_token() -> u32 {
         1
     } else {
         token
+    }
+}
+
+#[cfg(test)]
+mod absolute_sequence_tests {
+    use super::AbsoluteSequenceGate;
+
+    #[test]
+    fn absolute_mouse_sequence_drops_duplicates_and_reordered_packets() {
+        let mut gate = AbsoluteSequenceGate::default();
+        assert!(gate.accept(7, 10));
+        assert!(!gate.accept(7, 10));
+        assert!(!gate.accept(7, 9));
+        assert!(gate.accept(7, 11));
+
+        // A new session token starts a fresh sequence even if the old host
+        // left a much larger sequence number behind.
+        assert!(gate.accept(8, 1));
+        assert!(!gate.accept(8, 0));
+        assert!(gate.accept(9, u32::MAX - 1));
+        assert!(gate.accept(9, u32::MAX));
+        assert!(gate.accept(9, 0));
+        assert!(gate.accept(9, 1));
+        assert!(!gate.accept(9, u32::MAX));
     }
 }
 

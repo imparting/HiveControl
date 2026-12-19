@@ -80,6 +80,40 @@ pub fn fit_exact(client: (u32, u32), video: (u32, u32)) -> RECT {
     r
 }
 
+unsafe fn create_swapchain(
+    factory: &IDXGIFactory2,
+    device: &ID3D11Device,
+    hwnd: HWND,
+    size: (u32, u32),
+    tearing: bool,
+) -> Result<IDXGISwapChain1> {
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: size.0.max(1),
+        Height: size.1.max(1),
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: if tearing {
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+        } else {
+            0
+        },
+        ..Default::default()
+    };
+    let swapchain = factory
+        .CreateSwapChainForHwnd(device, hwnd, &desc, None, None)
+        .context("CreateSwapChainForHwnd")?;
+    let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES);
+    Ok(swapchain)
+}
+
 impl Renderer {
     pub fn new(hwnd: HWND, size: (u32, u32), vsync: bool) -> Result<Self> {
         unsafe {
@@ -127,33 +161,12 @@ impl Renderer {
                 );
             }
             let tearing = tearing.as_bool();
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: size.0.max(1),
-                Height: size.1.max(1),
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: if tearing {
-                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
-                } else {
-                    0
-                },
-                ..Default::default()
-            };
-            let swapchain = factory
-                .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-                .context("CreateSwapChainForHwnd")?;
-            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES);
+            let swapchain = create_swapchain(&factory, &device, hwnd, size, tearing)?;
             super::log_crumb(&format!(
                 "swapchain_ok {}x{} tearing={}",
-                desc.Width, desc.Height, tearing
+                size.0.max(1),
+                size.1.max(1),
+                tearing
             ));
 
             Ok(Renderer {
@@ -163,7 +176,37 @@ impl Renderer {
                 swapchain,
                 tearing,
                 vsync,
-                size: (desc.Width, desc.Height),
+                size: (size.0.max(1), size.1.max(1)),
+                vp: None,
+            })
+        }
+    }
+
+    /// Creates another swap chain for the same D3D11 device. Mirrored console
+    /// slots share one hardware decoder and one device while each slot keeps its
+    /// own independent swap chain and output view.
+    pub fn new_shared(primary: &Self, hwnd: HWND, size: (u32, u32), vsync: bool) -> Result<Self> {
+        unsafe {
+            let device = primary.device.clone();
+            let vdev = primary.vdev.clone();
+            let vctx = primary.vctx.clone();
+            let dxgi: IDXGIDevice = device.cast()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let swapchain = create_swapchain(&factory, &device, hwnd, size, primary.tearing)?;
+            super::log_crumb(&format!(
+                "swapchain_shared_ok {}x{} tearing={}",
+                size.0.max(1),
+                size.1.max(1),
+                primary.tearing
+            ));
+            Ok(Self {
+                device,
+                vdev,
+                vctx,
+                swapchain,
+                tearing: primary.tearing,
+                vsync,
+                size: (size.0.max(1), size.1.max(1)),
                 vp: None,
             })
         }

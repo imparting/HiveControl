@@ -412,6 +412,7 @@ pub struct Km04Sink<B: Km04Backend + 'static> {
 
 impl<B: Km04Backend + 'static> Km04Sink<B> {
     pub fn new(backend: B, screen: DisplayGeometry) -> Self {
+        hive_protocol::timing::ensure_high_resolution_timer();
         let state = Arc::new(Mutex::new(WorkerState {
             backend,
             translator: Km04Translator::new(screen),

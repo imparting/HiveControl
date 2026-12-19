@@ -291,8 +291,14 @@ fn plan_catch_up(batch: &[QueuedFrame], fps: u32, now: Instant) -> CatchUp {
     }
 }
 
+pub struct RenderTarget {
+    pub slot: usize,
+    pub hwnd: HWND,
+    pub client_size: (u32, u32),
+}
+
 enum RenderCommand {
-    Resize((u32, u32)),
+    Resize { target: usize, size: (u32, u32) },
     Stop,
 }
 
@@ -305,8 +311,7 @@ pub struct RenderWorker {
 impl RenderWorker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        hwnd: HWND,
-        client_size: (u32, u32),
+        targets: Vec<RenderTarget>,
         width: u32,
         height: u32,
         fps: u32,
@@ -315,9 +320,26 @@ impl RenderWorker {
         session_id: SessionId,
         metrics: Arc<Mutex<VideoMetrics>>,
     ) -> Result<Self> {
-        // CreateSwapChainForHwnd must run on the HWND owner thread. Decoder and
-        // Media Foundation setup happen on the dedicated render thread.
-        let renderer = Renderer::new(hwnd, client_size, false).context("create D3D11 renderer")?;
+        if targets.is_empty() {
+            bail!("render worker requires at least one target");
+        }
+        // CreateSwapChainForHwnd must run on each HWND owner thread. Every
+        // mirrored slot gets its own swap chain, but all slots share one D3D11
+        // device and one H.264 decoder so mirroring does not multiply GPU load.
+        let mut targets = targets.into_iter();
+        let first = targets.next().expect("targets is not empty");
+        let primary =
+            Renderer::new(first.hwnd, first.client_size, false).context("create D3D11 renderer")?;
+        let mut renderers = vec![(first.slot, primary)];
+        for target in targets {
+            let renderer =
+                Renderer::new_shared(&renderers[0].1, target.hwnd, target.client_size, false)
+                    .with_context(|| {
+                        format!("create mirrored D3D11 renderer for slot {}", target.slot)
+                    })?;
+            renderers.push((target.slot, renderer));
+        }
+
         let (commands, command_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
         let thread_video = video.clone();
@@ -327,7 +349,7 @@ impl RenderWorker {
                 unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 }
-                let session = match DisplaySession::from_renderer(renderer, width, height, fps) {
+                let session = match DisplaySession::from_renderers(renderers, width, height, fps) {
                     Ok(session) => {
                         let _ = ready_tx.send(Ok(()));
                         session
@@ -365,8 +387,12 @@ impl RenderWorker {
         }
     }
 
-    pub fn resize(&self, size: (u32, u32)) {
-        if self.commands.send(RenderCommand::Resize(size)).is_ok() {
+    pub fn resize(&self, target: usize, size: (u32, u32)) {
+        if self
+            .commands
+            .send(RenderCommand::Resize { target, size })
+            .is_ok()
+        {
             self.video.wake();
         }
     }
@@ -385,8 +411,8 @@ impl Drop for RenderWorker {
 fn handle_commands(session: &mut DisplaySession, commands: &Receiver<RenderCommand>) -> bool {
     loop {
         match commands.try_recv() {
-            Ok(RenderCommand::Resize(size)) => {
-                let _ = session.resize(size);
+            Ok(RenderCommand::Resize { target, size }) => {
+                let _ = session.resize_target(target, size);
             }
             Ok(RenderCommand::Stop) => return true,
             Err(TryRecvError::Empty) => return false,

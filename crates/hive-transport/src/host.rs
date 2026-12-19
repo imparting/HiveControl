@@ -84,6 +84,7 @@ impl PendingMotion {
 
 impl MouseRoute {
     pub fn new() -> Self {
+        hive_protocol::timing::ensure_high_resolution_timer();
         let shared = Arc::new(MouseRouteShared {
             state: Mutex::new(MouseRouteState::default()),
             wake: Condvar::new(),
@@ -99,11 +100,22 @@ impl MouseRoute {
     /// is not motion. The newest absolute position is sent by the pump.
     pub fn send(&self, event: &InputEvent) -> bool {
         let mut state = self.shared.state.lock().unwrap();
-        if !state.ready || state.targets.is_empty() || !state.pending.push(event) {
+        if !state.ready || state.targets.is_empty() {
+            return false;
+        }
+        // A high-polling-rate mouse calls this from the UI/hook thread
+        // hundreds or thousands of times per second. Only wake the pump when
+        // it was idle; while a sample is already pending the pump is either
+        // running or waiting for its next fixed-cadence deadline, so waking it
+        // on every overwrite adds scheduler jitter without reducing latency.
+        let was_idle = !state.pending.has_motion();
+        if !state.pending.push(event) {
             return false;
         }
         drop(state);
-        self.shared.wake.notify_one();
+        if was_idle {
+            self.shared.wake.notify_one();
+        }
         true
     }
 

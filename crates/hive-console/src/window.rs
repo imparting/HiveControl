@@ -37,7 +37,7 @@ use crate::backend::{
     spawn_backend, CommandSender, ConnectRequest, ConsoleCommand, ConsoleEvent, ConsoleLaunch,
     EventReceiver, GroupInfo, SessionInfo,
 };
-use crate::render::{RenderWorker, VideoHub, VideoMetrics};
+use crate::render::{RenderTarget, RenderWorker, VideoHub, VideoMetrics};
 
 const WINDOW_CLASS: windows::core::PCWSTR = w!("HiveControlConsole");
 const TILE_CLASS: windows::core::PCWSTR = w!("HiveControlVideoTile");
@@ -106,7 +106,6 @@ struct Tile {
     stream_generation: u64,
     hwnd: HWND,
     status_hwnd: HWND,
-    renderer: Option<RenderWorker>,
     metrics: Arc<Mutex<VideoMetrics>>,
 }
 
@@ -116,6 +115,9 @@ pub struct ConsoleState {
     backend_events: EventReceiver,
     backend_thread: Option<std::thread::JoinHandle<()>>,
     video: Arc<VideoHub>,
+    /// One render worker and decoder per real Agent session. Mirrored slots
+    /// sharing a session present that session's one decoded picture.
+    renderers: HashMap<SessionId, RenderWorker>,
     mouse_route: MouseRoute,
     input: HostInputCapture,
     primary_rect: CaptureRect,
@@ -236,6 +238,7 @@ pub fn run_launch(initial: Option<ConsoleLaunch>) -> Result<()> {
         backend_events: backend.events,
         backend_thread: Some(backend.thread),
         video: backend.video,
+        renderers: HashMap::new(),
         mouse_route,
         input,
         primary_rect,
@@ -655,7 +658,6 @@ impl ConsoleState {
                 stream_generation: 0,
                 hwnd,
                 status_hwnd,
-                renderer: None,
                 metrics: Arc::new(Mutex::new(VideoMetrics::default())),
             },
         );
@@ -664,11 +666,16 @@ impl ConsoleState {
 
     fn remove_tile(&mut self, slot: usize) {
         self.by_control_id.retain(|_, value| *value != slot);
+        let session = self.tiles.get(&slot).and_then(|tile| tile.session);
         if let Some(tile) = self.tiles.remove(&slot) {
-            drop(tile.renderer);
             unsafe {
                 let _ = DestroyWindow(tile.status_hwnd);
                 let _ = DestroyWindow(tile.hwnd);
+            }
+        }
+        if let Some(session) = session {
+            if self.session_slots(session).is_empty() {
+                self.renderers.remove(&session);
             }
         }
     }
@@ -946,6 +953,7 @@ impl ConsoleState {
                 let _ = self.backend.send(ConsoleCommand::SetLayout(layout));
             }
         }
+        let shared_metrics = Arc::new(Mutex::new(VideoMetrics::default()));
         for slot in &targets {
             if let Some(tile) = self.tiles.get_mut(slot) {
                 tile.label = info.label.clone();
@@ -954,13 +962,11 @@ impl ConsoleState {
                 tile.placeholder = None;
                 clear_tile_placeholder(tile.hwnd);
                 tile.stream_generation = info.stream_generation;
-                if let Ok(mut metrics) = tile.metrics.lock() {
-                    *metrics = VideoMetrics::default();
-                }
+                tile.metrics = Arc::clone(&shared_metrics);
             }
         }
+        self.start_session_renderer(info.session);
         for slot in &targets {
-            self.start_tile_renderer(*slot);
             self.refresh_tile_status(*slot);
         }
         if self.focused.is_none() {
@@ -978,7 +984,6 @@ impl ConsoleState {
             self.bind_session(info);
             return;
         }
-        let mut needs_renderer = Vec::new();
         for slot in &slots {
             if let Some(tile) = self.tiles.get_mut(slot) {
                 let stream_changed = tile.stream_generation != info.stream_generation;
@@ -990,13 +995,10 @@ impl ConsoleState {
                         *metrics = VideoMetrics::default();
                     }
                 }
-                if tile.renderer.is_none() {
-                    needs_renderer.push(*slot);
-                }
             }
         }
-        for slot in needs_renderer {
-            self.start_tile_renderer(slot);
+        if !self.renderers.contains_key(&info.session) {
+            self.start_session_renderer(info.session);
         }
         for slot in slots {
             self.refresh_tile_status(slot);
@@ -1004,45 +1006,60 @@ impl ConsoleState {
         self.layout_tiles();
     }
 
-    fn start_tile_renderer(&mut self, slot: usize) {
-        let Some(tile) = self.tiles.get(&slot) else {
-            return;
-        };
-        if tile.renderer.is_some() {
+    fn start_session_renderer(&mut self, session: SessionId) {
+        if self.renderers.contains_key(&session) {
             return;
         }
-        let Some(session) = tile.session else {
+        let mut targets = Vec::new();
+        let mut session_info = None;
+        let mut metrics = None;
+        for (slot, tile) in &self.tiles {
+            if tile.session != Some(session) {
+                continue;
+            }
+            let Some(info) = tile.info.as_ref() else {
+                continue;
+            };
+            if session_info.is_none() {
+                session_info = Some(info.clone());
+                metrics = Some(Arc::clone(&tile.metrics));
+            }
+            targets.push(RenderTarget {
+                slot: *slot,
+                hwnd: tile.hwnd,
+                client_size: client_size(tile.hwnd),
+            });
+        }
+        let Some(info) = session_info else {
             return;
         };
-        let Some(info) = tile.info.as_ref() else {
+        let Some(metrics) = metrics else {
             return;
         };
-        let hwnd = tile.hwnd;
-        let width = info.width;
-        let height = info.height;
-        let fps = info.fps;
-        let label = info.label.clone();
-        let metrics = Arc::clone(&tile.metrics);
-        let client = client_size(hwnd);
+        if targets.is_empty() {
+            return;
+        }
         let video = self.video.subscribe(session);
         match RenderWorker::new(
-            hwnd,
-            client,
-            width,
-            height,
-            fps,
+            targets,
+            info.width,
+            info.height,
+            info.fps,
             video,
             self.backend.clone(),
             session,
             metrics,
         ) {
             Ok(worker) => {
-                if let Some(tile) = self.tiles.get_mut(&slot) {
-                    tile.renderer = Some(worker);
-                    raise_child(tile.status_hwnd);
+                self.renderers.insert(session, worker);
+                for tile in self.tiles.values() {
+                    if tile.session == Some(session) {
+                        raise_child(tile.status_hwnd);
+                    }
                 }
             }
             Err(error) => {
+                let label = info.label.clone();
                 let _ = hive_service::logging::append_startup_event(
                     "error",
                     "console",
@@ -1084,6 +1101,7 @@ impl ConsoleState {
 
     fn handle_session_disconnected(&mut self, session: SessionId, reason: Option<String>) {
         self.video.close(session);
+        self.renderers.remove(&session);
         let slots = self.session_slots(session);
         let label = slots
             .first()
@@ -1102,7 +1120,6 @@ impl ConsoleState {
         if self.keep_disconnected_slots {
             for slot in slots {
                 if let Some(tile) = self.tiles.get_mut(&slot) {
-                    tile.renderer = None;
                     tile.session = None;
                     tile.info = None;
                     tile.label = label.clone();
@@ -1201,10 +1218,16 @@ impl ConsoleState {
     }
 
     fn resize_visible_decoders(&mut self) {
-        for tile in self.tiles.values_mut() {
+        for (slot, tile) in &self.tiles {
             let visible = unsafe { IsWindowVisible(tile.hwnd).as_bool() };
-            if visible {
-                resize_decoder(tile);
+            if !visible {
+                continue;
+            }
+            let Some(session) = tile.session else {
+                continue;
+            };
+            if let Some(worker) = self.renderers.get(&session) {
+                worker.resize(*slot, client_size(tile.hwnd));
             }
         }
     }
@@ -2691,12 +2714,6 @@ fn raise_child(hwnd: HWND) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-    }
-}
-
-fn resize_decoder(tile: &mut Tile) {
-    if let Some(renderer) = &tile.renderer {
-        renderer.resize(client_size(tile.hwnd));
     }
 }
 

@@ -28,6 +28,7 @@ use uuid::Uuid;
 static UI_MODE: AtomicBool = AtomicBool::new(false);
 
 fn main() {
+    hive_protocol::timing::ensure_high_resolution_timer();
     let args: Vec<String> = std::env::args().skip(1).collect();
     initialize_startup_logging(&args);
     match run(args) {

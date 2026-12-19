@@ -711,7 +711,9 @@ impl Drop for CaptureThread {
 
 pub struct DisplaySession {
     decoder: Decoder,
-    renderer: Renderer,
+    /// One entry per visual slot; mirrored slots share the device and decoder
+    /// but own distinct swap chains for independent window sizes.
+    renderers: Vec<(usize, Renderer)>,
     width: u32,
     height: u32,
     fps: u32,
@@ -739,13 +741,29 @@ impl DisplaySession {
     /// Finishes construction on the thread that will own the decoder. The
     /// swap chain (`Renderer`) must first be created on the HWND owner thread.
     pub fn from_renderer(renderer: Renderer, width: u32, height: u32, fps: u32) -> Result<Self> {
+        Self::from_renderers(vec![(0, renderer)], width, height, fps)
+    }
+
+    /// Creates one decoder and one D3D11 device for several mirrored slots.
+    /// Each entry is `(slot_id, renderer)`, where every renderer owns a swap
+    /// chain created on the HWND owner thread.
+    pub fn from_renderers(
+        renderers: Vec<(usize, Renderer)>,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<Self> {
+        let first = renderers
+            .first()
+            .context("DisplaySession requires at least one render target")?;
+        let device = first.1.device.clone();
         let com = ComGuard::init();
         let mf = MfGuard::startup().context("start Media Foundation")?;
-        let decoder = Decoder::new(&renderer.device, false, width, height, fps)
+        let decoder = Decoder::new(&device, false, width, height, fps)
             .context("create hardware H.264 decoder")?;
         Ok(Self {
             decoder,
-            renderer,
+            renderers,
             width,
             height,
             fps,
@@ -765,7 +783,7 @@ impl DisplaySession {
     /// Clones the multithread-protected D3D11 device so a replacement decoder
     /// can be prepared on a helper thread while the old stream keeps drawing.
     pub fn device(&self) -> windows::Win32::Graphics::Direct3D11::ID3D11Device {
-        self.renderer.device.clone()
+        self.renderers[0].1.device.clone()
     }
 
     /// Installs a decoder created in advance by the render loop's preparation
@@ -778,7 +796,17 @@ impl DisplaySession {
     }
 
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
-        self.renderer.resize(size)
+        for (_, renderer) in &mut self.renderers {
+            renderer.resize(size)?;
+        }
+        Ok(())
+    }
+
+    pub fn resize_target(&mut self, target: usize, size: (u32, u32)) -> Result<()> {
+        if let Some((_, renderer)) = self.renderers.iter_mut().find(|(slot, _)| *slot == target) {
+            renderer.resize(size)?;
+        }
+        Ok(())
     }
 
     /// Decodes one access unit without presenting it yet. The render loop
@@ -793,7 +821,10 @@ impl DisplaySession {
     }
 
     pub fn draw_decoded(&mut self, decoded: &crate::decoder::Decoded) -> Result<()> {
-        self.renderer.draw(decoded, (self.width, self.height))
+        for (_, renderer) in &mut self.renderers {
+            renderer.draw(decoded, (self.width, self.height))?;
+        }
+        Ok(())
     }
 
     pub fn decode_and_draw(&mut self, data: &[u8], frame_id: u32) -> Result<bool> {
@@ -808,7 +839,7 @@ impl DisplaySession {
     /// The existing D3D11 device and swap chain are kept, so switching quality
     /// does not tear down the video window or present a black frame.
     pub fn reconfigure(&mut self, width: u32, height: u32, fps: u32) -> Result<()> {
-        let decoder = Decoder::new(&self.renderer.device, false, width, height, fps)
+        let decoder = Decoder::new(&self.renderers[0].1.device, false, width, height, fps)
             .context("create replacement hardware H.264 decoder")?;
         self.decoder = decoder;
         self.width = width;
