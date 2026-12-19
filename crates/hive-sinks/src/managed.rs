@@ -119,6 +119,11 @@ impl InputSink for ManagedSink {
         };
         match active.apply(event) {
             Ok(outcome) => Ok(outcome),
+            // Unsupported is a deterministic capability boundary (for example
+            // KM04 has no horizontal wheel), not a hardware fault. Dropping
+            // the event keeps the selected route usable for all supported
+            // input instead of locking the session in RouteFaulted.
+            Err(SinkError::Unsupported(_)) => Ok(ApplyOutcome::DroppedUnsupported),
             Err(error) => {
                 state.error_count = state.error_count.saturating_add(1);
                 if active.release_all().is_err() {

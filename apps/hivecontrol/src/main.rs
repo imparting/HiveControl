@@ -332,7 +332,23 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .context("build Tokio runtime")
 }
 
+#[cfg(windows)]
+fn ensure_agent_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_agent_dpi_awareness() {}
+
 async fn run_agent(listen: String, password: String, name: String) -> anyhow::Result<()> {
+    // Cursor feedback and display geometry must share physical pixel coordinates
+    // regardless of the Windows display scaling (DPI) configured on the Agent.
+    ensure_agent_dpi_awareness();
     let displays = hive_media::displays::all();
     let display = hive_media::displays::choose(&displays, 0)
         .context("no Desktop Duplication display is available")?;
@@ -690,47 +706,33 @@ fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
         .filter(|path| path.is_file())
         .or_else(embedded_km04_dll)?;
     match WindowsKm04Backend::open(dll, None) {
-        Ok(mut backend) => {
+        Ok(backend) => {
             let geometry = DisplayGeometry {
                 width: u32::from(mode.width),
                 height: u32::from(mode.height),
             };
-            match backend.configure_absolute_screen(geometry.width as i32, geometry.height as i32) {
-                Ok(true) => {
-                    let _ = hive_service::logging::append_event(
-                        hive_service::logging::AGENT_LOG_FILE,
-                        "info",
-                        "km04_absolute_ready",
-                        &format!("{}x{}", geometry.width, geometry.height),
-                    );
-                }
-                Ok(false) => {
-                    let _ = hive_service::logging::append_event(
-                        hive_service::logging::AGENT_LOG_FILE,
-                        "warn",
-                        "km04_absolute_unsupported",
-                        "SDK rejected client screen resolution; using relative fallback",
-                    );
-                }
-                Err(error) => {
-                    let _ = hive_service::logging::append_event(
-                        hive_service::logging::AGENT_LOG_FILE,
-                        "error",
-                        "km04_config_failed",
-                        &error.to_string(),
-                    );
-                    eprintln!("KM04 HardwareSink configuration failed: {error}");
-                    return None;
-                }
-            }
             let model = backend.model().unwrap_or_default();
             let serial = backend.serial_number().unwrap_or_default();
+            let firmware = backend.firmware_version().unwrap_or_default();
             let _ = hive_service::logging::append_event(
                 hive_service::logging::AGENT_LOG_FILE,
                 "info",
                 "km04_ready",
-                &format!("model={model} serial={serial}"),
+                &format!(
+                    "model={model} serial={serial} firmware={firmware} geometry={}x{}",
+                    geometry.width, geometry.height
+                ),
             );
+            if km04_firmware_supports_side_buttons(&firmware) == Some(false) {
+                let _ = hive_service::logging::append_event(
+                    hive_service::logging::AGENT_LOG_FILE,
+                    "warn",
+                    "km04_side_buttons_unsupported",
+                    &format!(
+                        "firmware={firmware} requires 1.0.1.0+ for X1/X2; select SoftwareSink for side buttons on this device"
+                    ),
+                );
+            }
             let sink = Km04Sink::new(backend, geometry);
             Some(Arc::new(sink))
         }
@@ -746,6 +748,26 @@ fn open_km04(mode: DisplayMode) -> Option<Arc<dyn InputSink>> {
         }
     }
 }
+fn km04_firmware_supports_side_buttons(firmware: &str) -> Option<bool> {
+    let version = firmware.trim().trim_start_matches(['v', 'V']);
+    let parts = version
+        .split('.')
+        .take(4)
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() {
+        return None;
+    }
+    const REQUIRED: [u32; 4] = [1, 0, 1, 0];
+    for (index, required) in REQUIRED.into_iter().enumerate() {
+        let current = parts.get(index).copied().unwrap_or(0);
+        if current != required {
+            return Some(current > required);
+        }
+    }
+    Some(true)
+}
+
 fn print_help() {
     println!("Usage:");
     println!("  hivecontrol ui");
@@ -762,6 +784,15 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn km04_side_button_capability_uses_documented_firmware_threshold() {
+        assert_eq!(km04_firmware_supports_side_buttons("1.0.0.8"), Some(false));
+        assert_eq!(km04_firmware_supports_side_buttons("V1.0.1.0"), Some(true));
+        assert_eq!(km04_firmware_supports_side_buttons("1.0.1.2"), Some(true));
+        assert_eq!(km04_firmware_supports_side_buttons("1.1.0.0"), Some(true));
+        assert_eq!(km04_firmware_supports_side_buttons("unknown"), None);
+    }
 
     #[test]
     fn startup_log_redacts_password_arguments() {

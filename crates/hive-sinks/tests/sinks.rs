@@ -106,7 +106,9 @@ fn km04_translator_maps_keys_mouse_buttons_and_absolute_coordinates() {
         height: 1081,
     });
 
-    assert_eq!(translator.key(0x1e).unwrap(), Km04Key::Name("A"));
+    assert_eq!(translator.key(0x1e).unwrap(), Km04Key::Name("a"));
+    assert_eq!(translator.key(0x10).unwrap(), Km04Key::Name("q"));
+    assert_eq!(translator.key(0x32).unwrap(), Km04Key::Name("m"));
     assert_eq!(translator.key(0xe04b).unwrap(), Km04Key::Name("Left"));
     assert_eq!(translator.key(0x36).unwrap(), Km04Key::Name("RShift"));
     assert_eq!(translator.key(0xe01d).unwrap(), Km04Key::Name("RCtrl"));
@@ -114,7 +116,7 @@ fn km04_translator_maps_keys_mouse_buttons_and_absolute_coordinates() {
     assert!(translator.key(0xff00).is_none());
 
     let absolute = translator.translate(&mouse_move(u16::MAX, 0)).unwrap();
-    assert_eq!(absolute, vec![Km04Command::SetAbsolutePosition(1920, 0)]);
+    assert_eq!(absolute, vec![Km04Command::StepToward(1920, 0)]);
 
     let button = translator
         .translate(&InputEvent::MouseButton {
@@ -133,6 +135,23 @@ fn km04_translator_maps_keys_mouse_buttons_and_absolute_coordinates() {
         }
     );
     assert!(matches!(button[0], Km04Command::SetAbsolutePosition(_, _)));
+
+    let current_button = translator
+        .translate(&InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: false,
+            at_current: true,
+            x: 0x8000,
+            y: 0x4000,
+        })
+        .unwrap();
+    assert_eq!(
+        current_button,
+        vec![Km04Command::MouseButton {
+            button: Km04MouseButton::Left,
+            down: false
+        }]
+    );
 }
 
 #[test]
@@ -185,7 +204,7 @@ fn km04_sink_releases_all_inputs_when_a_backend_call_fails() {
     let backend = FakeKm04Backend::new();
     let records = backend.records();
     backend.fail_next(Km04Command::Key {
-        key: Km04Key::Name("A"),
+        key: Km04Key::Name("a"),
         down: true,
     });
     let sink = Km04Sink::new(
@@ -207,6 +226,162 @@ fn km04_sink_releases_all_inputs_when_a_backend_call_fails() {
     let seen = records.lock().unwrap();
     assert!(seen.iter().any(|entry| entry == "release_all_key"));
     assert!(seen.iter().any(|entry| entry == "release_all_mouse"));
+}
+
+#[test]
+fn managed_sink_drops_unsupported_events_without_faulting_or_switching() {
+    let hardware = Arc::new(RecordingSink::new(SinkKind::Km04));
+    let software = Arc::new(RecordingSink::new(SinkKind::Software));
+    hardware.fail_next_apply(SinkError::Unsupported("horizontal wheel"));
+    let managed = ManagedSink::new(software.clone(), Some(hardware.clone()));
+    managed
+        .switch(SinkSelection::Km04WithSoftwareFallback)
+        .unwrap();
+    let releases_after_switch = hardware.snapshot().release_calls;
+
+    assert_eq!(
+        managed
+            .apply(&InputEvent::Scroll { dx: 120, dy: 0 })
+            .unwrap(),
+        ApplyOutcome::DroppedUnsupported
+    );
+    let status = managed.status();
+    assert!(!status.faulted);
+    assert!(!status.fallback_active);
+    assert_eq!(status.active, Some(SinkKind::Km04));
+    assert_eq!(status.error_count, 0);
+    assert_eq!(hardware.snapshot().release_calls, releases_after_switch);
+    assert!(software.snapshot().applied.is_empty());
+
+    assert_eq!(
+        managed.apply(&mouse_move(7, 8)).unwrap(),
+        ApplyOutcome::Delivered
+    );
+    assert_eq!(hardware.snapshot().applied, vec![mouse_move(7, 8)]);
+}
+
+#[test]
+fn km04_sink_ignores_capability_gaps_and_keeps_supported_input_alive() {
+    let hardware = Arc::new(Km04Sink::new(
+        FakeKm04Backend::new(),
+        DisplayGeometry {
+            width: 1920,
+            height: 1080,
+        },
+    ));
+    let software = Arc::new(RecordingSink::new(SinkKind::Software));
+    let managed = ManagedSink::new(software.clone(), Some(hardware.clone()));
+
+    assert_eq!(
+        managed
+            .apply(&InputEvent::Scroll { dx: 120, dy: 0 })
+            .unwrap(),
+        ApplyOutcome::DroppedUnsupported
+    );
+    assert_eq!(
+        managed
+            .apply(&InputEvent::Key {
+                scancode: 0xff00,
+                down: true,
+                repeat: false,
+            })
+            .unwrap(),
+        ApplyOutcome::DroppedUnsupported
+    );
+    assert_eq!(
+        managed
+            .apply(&InputEvent::Key {
+                scancode: 0x1e,
+                down: true,
+                repeat: false,
+            })
+            .unwrap(),
+        ApplyOutcome::Delivered
+    );
+    assert_eq!(
+        managed
+            .apply(&InputEvent::Scroll { dx: 0, dy: 120 })
+            .unwrap(),
+        ApplyOutcome::Delivered
+    );
+
+    let status = managed.status();
+    assert!(!status.faulted);
+    assert_eq!(status.active, Some(SinkKind::Km04));
+    assert_eq!(status.error_count, 0);
+    assert_eq!(hardware.error_count(), 0);
+    assert!(software.snapshot().applied.is_empty());
+}
+
+#[test]
+fn managed_sink_software_selection_routes_every_standard_input_to_software() {
+    let hardware = Arc::new(RecordingSink::new(SinkKind::Km04));
+    let software = Arc::new(RecordingSink::new(SinkKind::Software));
+    let managed = ManagedSink::new(software.clone(), Some(hardware.clone()));
+    managed.switch(SinkSelection::Software).unwrap();
+
+    let events = vec![
+        mouse_move(100, 200),
+        InputEvent::MouseRelative { dx: 20, dy: -10 },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            at_current: false,
+            x: 100,
+            y: 200,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: false,
+            at_current: false,
+            x: 100,
+            y: 200,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Right,
+            down: true,
+            at_current: true,
+            x: 0,
+            y: 0,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::Middle,
+            down: true,
+            at_current: true,
+            x: 0,
+            y: 0,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::X1,
+            down: true,
+            at_current: true,
+            x: 0,
+            y: 0,
+        },
+        InputEvent::MouseButton {
+            button: MouseButton::X2,
+            down: true,
+            at_current: true,
+            x: 0,
+            y: 0,
+        },
+        InputEvent::Scroll { dx: 120, dy: -120 },
+        InputEvent::Key {
+            scancode: 0x1e,
+            down: true,
+            repeat: false,
+        },
+        InputEvent::ReleaseAll,
+    ];
+    for event in &events {
+        assert_eq!(managed.apply(event).unwrap(), ApplyOutcome::Delivered);
+    }
+
+    let status = managed.status();
+    assert_eq!(status.active, Some(SinkKind::Software));
+    assert_eq!(status.error_count, 0);
+    assert_eq!(software.snapshot().applied, events);
+    assert!(hardware.snapshot().applied.is_empty());
 }
 
 #[test]

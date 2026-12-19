@@ -252,8 +252,8 @@ impl SoftwareSinkInner {
     fn release_locked(&self, state: &mut State) -> Result<(), SinkError> {
         self.motion.lock().unwrap().clear();
         let mut inputs = Vec::new();
-        for scancode in state.keys.drain() {
-            inputs.push(key_input(scancode, false));
+        for scancode in &state.keys {
+            inputs.push(key_input(*scancode, false));
         }
         for button in [
             MouseButton::Left,
@@ -267,10 +267,14 @@ impl SoftwareSinkInner {
                 inputs.push(mouse(0, 0, data, flags));
             }
         }
-        state.buttons = 0;
         if !inputs.is_empty() {
             send_inputs(&inputs)?;
         }
+        // Keep the held-input set until SendInput accepts the release so a
+        // transient failure can be retried instead of forgetting a stuck key
+        // or mouse button.
+        state.keys.clear();
+        state.buttons = 0;
         Ok(())
     }
 }
@@ -503,5 +507,69 @@ mod tests {
         assert_eq!(stream_point(rect, 0, 0), (-1920, 100));
         assert_eq!(stream_point(rect, 0x8000, 0x4000), (-960, 370));
         assert_eq!(stream_point(rect, 65535, 65535), (-1, 1179));
+    }
+
+    #[test]
+    fn full_hd_round_trip_stays_within_one_pixel() {
+        let rect = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        for pixel in 0..1920 {
+            let normalized = pixel * 65535 / 1919;
+            let decoded = stream_point(rect, normalized as u16, 0).0;
+            assert!((decoded - pixel).abs() <= 1, "x={pixel} decoded={decoded}");
+        }
+        for pixel in 0..1080 {
+            let normalized = pixel * 65535 / 1079;
+            let decoded = stream_point(rect, 0, normalized as u16).1;
+            assert!((decoded - pixel).abs() <= 1, "y={pixel} decoded={decoded}");
+        }
+    }
+
+    #[test]
+    fn all_five_mouse_buttons_have_distinct_win32_down_and_up_flags() {
+        assert_eq!(
+            mouse_button_flags(MouseButton::Left, true),
+            (MOUSEEVENTF_LEFTDOWN, 0)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::Left, false),
+            (MOUSEEVENTF_LEFTUP, 0)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::Right, true),
+            (MOUSEEVENTF_RIGHTDOWN, 0)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::Right, false),
+            (MOUSEEVENTF_RIGHTUP, 0)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::Middle, true),
+            (MOUSEEVENTF_MIDDLEDOWN, 0)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::Middle, false),
+            (MOUSEEVENTF_MIDDLEUP, 0)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::X1, true),
+            (MOUSEEVENTF_XDOWN, 1)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::X1, false),
+            (MOUSEEVENTF_XUP, 1)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::X2, true),
+            (MOUSEEVENTF_XDOWN, 2)
+        );
+        assert_eq!(
+            mouse_button_flags(MouseButton::X2, false),
+            (MOUSEEVENTF_XUP, 2)
+        );
     }
 }

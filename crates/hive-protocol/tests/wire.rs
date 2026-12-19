@@ -72,6 +72,31 @@ fn key_and_mouse_button_frames_match_uulan_v2_payloads() {
 }
 
 #[test]
+fn all_standard_mouse_buttons_keep_uulan_v2_wire_codes() {
+    let buttons = [
+        (MouseButton::Left, 0u8),
+        (MouseButton::Right, 1),
+        (MouseButton::Middle, 2),
+        (MouseButton::X1, 3),
+        (MouseButton::X2, 4),
+    ];
+    for (button, wire) in buttons {
+        let event = InputEvent::MouseButton {
+            button,
+            down: true,
+            at_current: true,
+            x: 0x1234,
+            y: 0xabcd,
+        };
+        let frame = encode_tcp_event(&event).unwrap();
+        assert_eq!(frame.kind, T_MOUSE_BUTTON);
+        assert_eq!(frame.payload[0], wire);
+        assert_eq!(frame.payload[1], 3);
+        assert_eq!(decode_tcp_event(&frame).unwrap(), event);
+    }
+}
+
+#[test]
 fn scroll_release_and_mouse_motion_keep_exact_wire_semantics() {
     let scroll = InputEvent::Scroll { dx: 0, dy: -240 };
     assert_eq!(

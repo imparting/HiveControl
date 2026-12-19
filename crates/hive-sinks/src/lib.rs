@@ -30,6 +30,9 @@ pub enum SinkError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
     Delivered,
+    /// The sink does not implement this standard input on the current
+    /// backend/firmware. The event was discarded without faulting the route.
+    DroppedUnsupported,
     DroppedAfterFallback,
 }
 
@@ -212,6 +215,10 @@ impl InputSink for SinkRouter {
         let current = active_sink(&state);
         match current.apply(event) {
             Ok(outcome) => Ok(outcome),
+            // A capability gap (for example KM04's missing horizontal wheel
+            // or an unmapped scancode) is not a failed route. Keep the active
+            // sink alive so later supported events continue to work.
+            Err(SinkError::Unsupported(_)) => Ok(ApplyOutcome::DroppedUnsupported),
             Err(error) => {
                 state.error_count = state.error_count.saturating_add(1);
                 if current.release_all().is_err() {

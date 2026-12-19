@@ -11,8 +11,9 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
 ## Implemented
 
 - Versioned HiveControl control protocol and uulan v2 input payloads for
-  keyboard, mouse buttons, scroll, absolute/relative mouse motion and
-  release-all, carried over TCP or the token-authenticated UDP channel.
+  keyboard, all five standard mouse buttons (left, right, middle, X1, X2),
+  vertical/horizontal scroll, absolute/relative mouse motion and release-all,
+  carried over TCP or the token-authenticated UDP channel.
 - Machine-wide Host/Agent role coordination across user sessions and the
   SYSTEM service using Windows named mutexes. A controlled machine cannot act
   as a Host; a machine hosting sessions cannot be controlled by another Host.
@@ -50,6 +51,12 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   sinks, optional no-replay fallback and hardware error accounting. When a KM04
   is detected, the Agent defaults to the hardware sink without implicit
   software fallback; the Host can override the selection.
+- Standard mouse coverage is five buttons plus tilt/vertical wheel. Buttons
+  beyond X1/X2 are not a Windows mouse event: when a multi-button mouse driver
+  remaps them to a standard mouse button, wheel, or key combination, HiveControl
+  captures and forwards that remapped input unchanged. Raw HID button numbers
+  above 5 would require a protocol extension and are not supported by the KM04
+  SDK.
 - An Agent service supervisor that watches `agent.json`, launches/restarts the
   session worker in the active console session, and transports clipping,
   display-mode rollback and Sink status messages.
@@ -110,11 +117,24 @@ The installer protects the Agent directory so standard users have read-only
 access while SYSTEM and Administrators can modify it. The UI requests
 elevation before changing the Agent configuration.
 
-## Release gates not yet physically validated on this workstation
+## Physical validation status and remaining release gates
 
-- No physical KM04 device is attached. Opening the real device, absolute
-  coordinates, modifier combinations, side buttons, error returns and
-  release-all behavior remain physical-hardware release gates.
+- The attached AP-KM04 (firmware 1.0.0.8) has been physically exercised for
+  cursor motion, click accuracy, Shift combinations, drag, relative mode and
+  release-all. A Rust `Km04Sink` probe ran 165 clicks across Windows pointer
+  speeds 1, 2, 4, 6, 8, 10, 12, 14, 16, 18 and 20; every click stayed within
+  2px (1px at speeds up to 14, 2px at 16-20), and the original pointer speed
+  was restored. Current-session display scaling at 125%, 150% and 175% was
+  also tested with PerMonitorV2 physical coordinates: software absolute moves
+  were 0px off and KM04 clicks were at most 1px off, then scaling was restored
+  to 100%.
+- SoftwareSink was physically regression-tested for absolute and relative
+  motion, left/right/middle/X1/X2 down/up, vertical and horizontal wheel,
+  Shift+A, and ReleaseAll; all passed (absolute click error 0px). KM04 firmware
+  1.0.0.8 does not emit OS X1/X2 events (the SDK documents side-button support
+  from firmware 1.0.1.0) and KM04 has no horizontal-wheel command. Those
+  capability gaps are dropped without faulting the route; selecting Software
+  provides X1/X2 and horizontal wheel on this machine.
 - The current workstation account is not an administrator. Service
   registration, Session 1 worker launch, upgrade/uninstall, firewall behavior
   and UAC configuration write must still be verified in an administrator
