@@ -234,6 +234,10 @@ struct ClipboardTracker {
     baseline_ready: bool,
     host_sequence: u32,
     remote_sequence: u32,
+    /// Last remote clipboard content we fetched or pushed (normalized);
+    /// outer `None` means not fetched yet. Lets the local-change path skip
+    /// pushing when the content already matches the Agent's.
+    known_remote_text: Option<Option<String>>,
 }
 async fn run_backend(
     mut commands: mpsc::UnboundedReceiver<ConsoleCommand>,
@@ -289,7 +293,13 @@ async fn run_backend(
                     if pending_alignment.is_some() {
                         rollback_alignment(&mut pool, &mut pending_alignment, &events, &notify).await;
                     }
-                    let _ = pool.release_all().await;
+                    // One release pass for the whole pool, bounded so a
+                    // slow/dead Agent cannot stall console teardown.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        pool.release_all(),
+                    )
+                    .await;
                     break;
                 }
                 if matches!(command, ConsoleCommand::Disconnect(_)) && pending_alignment.is_some() {
@@ -569,21 +579,25 @@ async fn sync_clipboard(pool: &mut HostPool, tracker: &mut ClipboardTracker) {
     let Some(session) = pool.policy().focused() else {
         tracker.session = None;
         tracker.baseline_ready = false;
+        tracker.known_remote_text = None;
         return;
     };
     if tracker.session != Some(session) {
         tracker.session = Some(session);
         tracker.baseline_ready = false;
+        tracker.known_remote_text = None;
     }
     let Ok(local_text) = hive_clipboard::read_text() else {
         return;
     };
     let local_text = local_text.map(|text| hive_clipboard::normalize_text(&text));
     let local_sequence = hive_clipboard::sequence();
-    let Ok((remote_sequence, remote_text)) = pool.get_clipboard(session).await else {
+    // Cheap poll first: only the remote sequence number crosses the wire.
+    // The full remote text is fetched solely when that sequence changes,
+    // so a large clipboard no longer saturates the backend every 200 ms.
+    let Ok(remote_sequence) = pool.get_clipboard_sequence(session).await else {
         return;
     };
-    let remote_text = remote_text.map(|text| hive_clipboard::normalize_text(&text));
 
     if !tracker.baseline_ready {
         tracker.host_sequence = local_sequence;
@@ -594,10 +608,15 @@ async fn sync_clipboard(pool: &mut HostPool, tracker: &mut ClipboardTracker) {
 
     if local_sequence != tracker.host_sequence {
         tracker.host_sequence = local_sequence;
-        if local_text != remote_text {
-            if let Some(text) = local_text {
+        let already_remote = matches!(
+            &tracker.known_remote_text,
+            Some(known) if known == &local_text
+        );
+        if !already_remote {
+            if let Some(text) = local_text.clone() {
                 if let Ok(sequence) = pool.set_clipboard(session, text).await {
                     tracker.remote_sequence = sequence;
+                    tracker.known_remote_text = Some(local_text.clone());
                 }
             }
         }
@@ -606,12 +625,26 @@ async fn sync_clipboard(pool: &mut HostPool, tracker: &mut ClipboardTracker) {
 
     if remote_sequence != tracker.remote_sequence {
         tracker.remote_sequence = remote_sequence;
-        if remote_text != local_text {
-            if let Some(text) = remote_text {
-                let windows_text = text.replace('\n', "\r\n");
-                if hive_clipboard::write_text(&windows_text).is_ok() {
-                    tracker.host_sequence = hive_clipboard::sequence();
+        match pool.get_clipboard(session).await {
+            Ok((sequence, remote_text)) => {
+                tracker.remote_sequence = sequence;
+                let remote_text = remote_text.map(|text| hive_clipboard::normalize_text(&text));
+                tracker.known_remote_text = Some(remote_text.clone());
+                if remote_text != local_text {
+                    if let Some(text) = remote_text {
+                        let windows_text = text.replace('\n', "\r\n");
+                        if hive_clipboard::write_text(&windows_text).is_ok() {
+                            tracker.host_sequence = hive_clipboard::sequence();
+                        }
+                    }
                 }
+            }
+            Err(_) => {
+                // Oversize or transiently unreadable remote clipboard:
+                // forget the cached content but keep the new sequence, so
+                // the next polls do not refetch the same oversize text
+                // every 200 ms. Sync resumes when either side changes.
+                tracker.known_remote_text = None;
             }
         }
     }

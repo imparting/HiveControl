@@ -109,6 +109,15 @@ pub enum ControlMessage {
         lease_epoch: u64,
         sequence: u32,
     },
+    /// Cheap clipboard poll: returns only the sequence number so the Host
+    /// does not re-transfer the full clipboard contents every poll tick.
+    GetClipboardSequence {
+        lease_epoch: u64,
+    },
+    ClipboardSequence {
+        lease_epoch: u64,
+        sequence: u32,
+    },
     RollbackDisplayMode {
         lease_epoch: u64,
     },

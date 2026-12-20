@@ -22,6 +22,10 @@ use windows::Win32::System::Threading::{
 use crate::backend::{CommandSender, ConsoleCommand};
 
 const MAX_QUEUED_FRAMES: usize = 8;
+/// Byte budget per subscriber queue, so the frame-count cap cannot be
+/// multiplied by maximal frames into gigabytes (9 mirror slots times
+/// 8 times 64 MiB). One oversize frame is dropped and marked reset.
+const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BATCH_FRAMES: usize = 6;
 const MIN_BACKLOG_US: u64 = 35_000;
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(200);
@@ -94,6 +98,18 @@ impl VideoSession {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return;
+        }
+        if frame.data.len() > MAX_QUEUED_BYTES {
+            state.reset = true;
+            return;
+        }
+        let mut queued_bytes: usize = state.frames.iter().map(|q| q.frame.data.len()).sum();
+        while queued_bytes + frame.data.len() > MAX_QUEUED_BYTES {
+            let Some(oldest) = state.frames.pop_front() else {
+                break;
+            };
+            queued_bytes -= oldest.frame.data.len();
+            state.reset = true;
         }
         if state.frames.len() >= MAX_QUEUED_FRAMES {
             // Keep only a newer keyframe when one is present; otherwise the
@@ -201,6 +217,19 @@ impl VideoHub {
             .or_default()
             .push(Arc::clone(&video));
         video
+    }
+
+    /// Removes one subscription (used when its render worker failed to
+    /// start or was torn down). Without this, orphaned queues keep
+    /// receiving clones of every frame for the rest of the session.
+    pub fn unsubscribe(&self, session: SessionId, video: &Arc<VideoSession>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(videos) = sessions.get_mut(&session) {
+            videos.retain(|candidate| !Arc::ptr_eq(candidate, video));
+            if videos.is_empty() {
+                sessions.remove(&session);
+            }
+        }
     }
 
     fn subscribers(&self, session: SessionId) -> Vec<Arc<VideoSession>> {
@@ -918,7 +947,7 @@ mod tests {
                 id,
                 key,
                 capture_us: 0,
-                data: vec![id as u8; 8],
+                data: vec![id as u8; 8].into(),
             },
             received_at: now - Duration::from_millis(age_ms),
         }
@@ -968,7 +997,7 @@ mod tests {
                 id,
                 key: id == 6,
                 capture_us: 0,
-                data: vec![id as u8],
+                data: vec![id as u8].into(),
             });
         }
         let state = video.state.lock().unwrap();
@@ -977,6 +1006,63 @@ mod tests {
         assert_eq!(state.frames.front().unwrap().frame.id, 6);
         assert!(state.frames.front().unwrap().frame.key);
     }
+    #[test]
+    fn unsubscribe_stops_frame_delivery_to_that_slot() {
+        let hub = VideoHub::default();
+        let session = SessionId::from(uuid::Uuid::from_u128(7));
+        let kept = hub.subscribe(session);
+        let dropped = hub.subscribe(session);
+        let make = |id: u32| AssembledFrame {
+            id,
+            key: true,
+            capture_us: 0,
+            data: vec![id as u8].into(),
+        };
+        hub.push(session, make(1));
+        hub.unsubscribe(session, &dropped);
+        hub.push(session, make(2));
+        assert_eq!(kept.state.lock().unwrap().frames.len(), 2);
+        assert_eq!(
+            dropped.state.lock().unwrap().frames.len(),
+            1,
+            "unsubscribed slot must not receive later frames"
+        );
+    }
+
+    #[test]
+    fn bounded_queue_enforces_a_byte_budget_not_just_a_frame_count() {
+        let video = VideoSession::new();
+        let big = |id: u32| AssembledFrame {
+            id,
+            key: false,
+            capture_us: 0,
+            data: vec![7u8; 20 * 1024 * 1024].into(),
+        };
+        video.push(big(1));
+        video.push(big(2));
+        video.push(big(3));
+        {
+            let state = video.state.lock().unwrap();
+            let queued_bytes: usize = state.frames.iter().map(|q| q.frame.data.len()).sum();
+            assert!(
+                queued_bytes <= MAX_QUEUED_BYTES,
+                "queued {queued_bytes} bytes"
+            );
+            assert_eq!(state.frames.back().unwrap().frame.id, 3);
+            assert!(state.reset, "evicting by bytes must request a resync");
+        }
+
+        // A single frame larger than the whole budget is dropped outright.
+        video.push(AssembledFrame {
+            id: 99,
+            key: true,
+            capture_us: 0,
+            data: vec![0u8; MAX_QUEUED_BYTES + 1].into(),
+        });
+        let state = video.state.lock().unwrap();
+        assert!(state.frames.iter().all(|q| q.frame.id != 99));
+    }
+
     #[test]
     fn stream_switch_keeps_old_frames_flowing_and_preserves_the_encoder_boundary() {
         let video = VideoSession::new();
@@ -992,7 +1078,7 @@ mod tests {
                 id,
                 key,
                 capture_us: 0,
-                data: vec![id as u8],
+                data: vec![id as u8].into(),
             });
         }
         let batch = video.wait_batch(Duration::ZERO);

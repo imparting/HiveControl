@@ -676,6 +676,7 @@ impl ConsoleState {
         if let Some(session) = session {
             if self.session_slots(session).is_empty() {
                 self.renderers.remove(&session);
+                self.video.close(session);
             }
         }
     }
@@ -1045,7 +1046,7 @@ impl ConsoleState {
             info.width,
             info.height,
             info.fps,
-            video,
+            Arc::clone(&video),
             self.backend.clone(),
             session,
             metrics,
@@ -1059,6 +1060,7 @@ impl ConsoleState {
                 }
             }
             Err(error) => {
+                self.video.unsubscribe(session, &video);
                 let label = info.label.clone();
                 let _ = hive_service::logging::append_startup_event(
                     "error",
@@ -2212,10 +2214,12 @@ impl ConsoleState {
         if self.alignment_pending {
             let _ = self.backend.send(ConsoleCommand::RollbackAlignment);
         }
-        let _ = self.backend.send(ConsoleCommand::ReleaseAll);
+        // Shutdown alone releases every session on the backend; sending
+        // ReleaseAll first released twice and could block the UI thread
+        // for two sequential rounds of per-Agent response timeouts.
         let _ = self.backend.send(ConsoleCommand::Shutdown);
         if let Some(thread) = self.backend_thread.take() {
-            let _ = thread.join();
+            join_backend_thread(thread);
         }
     }
 }
@@ -2228,8 +2232,22 @@ impl Drop for ConsoleState {
         }
         let _ = self.backend.send(ConsoleCommand::Shutdown);
         if let Some(thread) = self.backend_thread.take() {
-            let _ = thread.join();
+            join_backend_thread(thread);
         }
+    }
+}
+
+/// Joins the backend thread with a bounded wait on the UI thread: the
+/// backend self-limits its shutdown release, and a wedged backend must
+/// not freeze window teardown forever (the handle is simply dropped,
+/// detaching the thread, after the grace period).
+fn join_backend_thread(thread: std::thread::JoinHandle<()>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+    while !thread.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if thread.is_finished() {
+        let _ = thread.join();
     }
 }
 

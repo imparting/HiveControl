@@ -33,6 +33,11 @@ fn atomically_replaces_existing_config_without_leaving_a_temp_file() {
         name: "DESK-B".into(),
     };
     hive_service::config::write_config_to(&path, &first).unwrap();
+    let stored = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !stored.contains("first-pass"),
+        "the Agent password must not be stored as plaintext: {stored}"
+    );
     hive_service::config::write_config_to(&path, &second).unwrap();
     assert_eq!(
         hive_service::config::read_config_from(&path).unwrap(),
@@ -47,14 +52,33 @@ fn atomically_replaces_existing_config_without_leaving_a_temp_file() {
 }
 
 #[test]
-fn enabled_config_allows_an_empty_password_but_requires_listen() {
-    let passwordless = AgentConfigFile {
+fn enabled_config_allows_an_empty_password_only_on_loopback() {
+    let loopback = AgentConfigFile {
+        enabled: true,
+        listen: "127.0.0.1:47810".into(),
+        password: String::new(),
+        name: "LOOPBACK".into(),
+    };
+    assert!(hive_service::config::validate_config(&loopback).is_ok());
+
+    let wildcard = AgentConfigFile {
         enabled: true,
         listen: DEFAULT_LISTEN.into(),
         password: String::new(),
-        name: "PASSWORDLESS".into(),
+        name: "WILDCARD".into(),
     };
-    assert!(hive_service::config::validate_config(&passwordless).is_ok());
+    assert!(
+        hive_service::config::validate_config(&wildcard).is_err(),
+        "an enabled all-interfaces Agent must require a password"
+    );
+
+    let disabled = AgentConfigFile {
+        enabled: false,
+        listen: DEFAULT_LISTEN.into(),
+        password: String::new(),
+        name: "DISABLED".into(),
+    };
+    assert!(hive_service::config::validate_config(&disabled).is_ok());
 
     let invalid_listen = AgentConfigFile {
         enabled: false,

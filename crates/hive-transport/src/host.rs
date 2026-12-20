@@ -641,6 +641,16 @@ impl HostPool {
         Ok(handle.client.get_clipboard().await?)
     }
 
+    pub async fn get_clipboard_sequence(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<u32, PoolError> {
+        let handle = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(PoolError::UnknownSession)?;
+        Ok(handle.client.get_clipboard_sequence().await?)
+    }
     pub async fn set_clipboard(
         &mut self,
         session_id: SessionId,
@@ -733,11 +743,22 @@ impl HostPool {
     }
     pub async fn release_all(&mut self) -> Result<(), PoolError> {
         let _ = self.gate.input(InputEvent::ReleaseAll);
+        // Best effort across every session: a dead or slow Agent must not
+        // prevent the remaining Agents from releasing held input, or a
+        // remote machine can be left with a stuck key/button.
+        let mut first_error: Option<PoolError> = None;
         for handle in self.sessions.values_mut() {
-            handle.client.release_all().await?;
+            if let Err(error) = handle.client.release_all().await {
+                if first_error.is_none() {
+                    first_error = Some(error.into());
+                }
+            }
         }
         self.refresh_mouse_route();
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn input_gate(&self) -> &InputGate {
@@ -791,6 +812,7 @@ impl HostPool {
     }
 
     async fn sync_video_profiles(&mut self) -> Result<(), PoolError> {
+        let mut first_error: Option<PoolError> = None;
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         let connected_count = ids.len().max(1);
         let hook = self.stream_switch.clone();
@@ -832,11 +854,18 @@ impl HostPool {
                     if let Some(hook) = &hook {
                         hook(session_id, StreamSwitch::Cancelled);
                     }
-                    return Err(error.into());
+                    // Continue with the remaining sessions so one dead Agent
+                    // does not leave the rest on stale profiles.
+                    if first_error.is_none() {
+                        first_error = Some(error.into());
+                    }
                 }
             }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     async fn apply_current_plan(&mut self) -> Result<(), PoolError> {
@@ -845,17 +874,36 @@ impl HostPool {
         let actions = self.gate.set_plan(plan, &available)?;
         // Disable direct mouse motion before awaiting release confirmations.
         self.refresh_mouse_route();
+        // Keep releasing the remaining sessions after a failure; only
+        // sessions that confirmed are marked input-safe, and the gate stays
+        // in the waiting-safe state (dropping new input) while any failed
+        // session remains unconfirmed.
+        let mut first_error: Option<PoolError> = None;
         for action in actions {
             if let GateAction::Release { session, .. } = action {
                 let Some(handle) = self.sessions.get_mut(&session) else {
-                    return Err(PoolError::UnknownSession);
+                    if first_error.is_none() {
+                        first_error = Some(PoolError::UnknownSession);
+                    }
+                    continue;
                 };
-                handle.client.release_all().await?;
-                self.gate.input_safe(session);
+                match handle.client.release_all().await {
+                    Ok(()) => {
+                        self.gate.input_safe(session);
+                    }
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error.into());
+                        }
+                    }
+                }
             }
         }
         self.refresh_mouse_route();
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn refresh_mouse_route(&self) {

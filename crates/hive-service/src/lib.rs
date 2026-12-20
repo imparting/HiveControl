@@ -1,4 +1,5 @@
 pub mod config;
+pub mod dpapi;
 pub mod logging;
 
 #[cfg(windows)]

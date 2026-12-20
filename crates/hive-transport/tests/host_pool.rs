@@ -9,7 +9,7 @@ use hive_protocol::AgentId;
 use hive_session::gate::InputMode;
 use hive_session::lease::{MachineRoleError, MachineRoleLock, RoleGuard};
 use hive_session::policy::{Layout, TargetSelector};
-use hive_sinks::{RecordingSink, SinkKind};
+use hive_sinks::{RecordingSink, SinkError, SinkKind};
 use hive_transport::host::{HostPool, MouseRoute, StreamSwitch};
 use hive_transport::server::{serve_agent, AgentConfig};
 use tokio::net::TcpListener;
@@ -512,4 +512,37 @@ async fn pool_keeps_the_machine_host_role_until_the_last_session_disconnects() {
 
     a1.task.abort();
     a2.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_all_reaches_remaining_agents_after_the_first_one_fails() {
+    let a1 = agent(1, display(1920, 1080)).await;
+    let a2 = agent(2, display(1920, 1080)).await;
+    let a3 = agent(3, display(1920, 1080)).await;
+    let mut pool = HostPool::new();
+    for (index, item) in [&a1, &a2, &a3].iter().enumerate() {
+        pool.connect(format!("PC-{}", index + 1), item.address, "secret")
+            .await
+            .unwrap();
+    }
+    let before2 = a2.sink.snapshot().release_calls;
+    let before3 = a3.sink.snapshot().release_calls;
+
+    // The first Agent's release fails outright.
+    a1.sink.fail_next_release(SinkError::ReleaseFailed);
+
+    // The pool must still release the remaining Agents instead of bailing
+    // out on the first error and leaving their inputs stuck down.
+    let result = pool.release_all().await;
+    assert!(result.is_err(), "the dead first agent must be reported");
+    assert!(
+        a2.sink.snapshot().release_calls > before2,
+        "second agent never received ReleaseAll"
+    );
+    assert!(
+        a3.sink.snapshot().release_calls > before3,
+        "third agent never received ReleaseAll"
+    );
+    a2.task.abort();
+    a3.task.abort();
 }

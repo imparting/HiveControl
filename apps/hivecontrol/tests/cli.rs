@@ -98,12 +98,27 @@ fn parses_service_and_session_worker_commands() {
         parse_args(&args(&["session-worker", "--config", "agent.json"])).unwrap(),
         CliCommand::SessionWorker {
             config: "agent.json".into(),
+            stop_file: None,
         }
     );
     assert!(matches!(
         parse_args(&args(&["session-worker"])),
         Err(CliError::MissingOption("--config"))
     ));
+    assert_eq!(
+        parse_args(&args(&[
+            "session-worker",
+            "--config",
+            "agent.json",
+            "--stop-file",
+            "stop.flag"
+        ]))
+        .unwrap(),
+        CliCommand::SessionWorker {
+            config: "agent.json".into(),
+            stop_file: Some("stop.flag".into()),
+        }
+    );
 }
 #[test]
 fn parses_elevated_agent_config_request() {

@@ -304,7 +304,7 @@ async fn broadcast_encoded_frames_cross_the_real_udp_video_path() {
     }
     let frame = received.expect("video frame over UDP");
     assert!(frame.key);
-    assert_eq!(frame.data, data);
+    assert_eq!(&*frame.data, data.as_slice());
     assert!(
         frame.capture_us > 1_000_000_000_000_000,
         "UDP clock sync should translate capture time into the viewer wall clock"
@@ -508,10 +508,12 @@ async fn display_modes_confirm_and_auto_rollback_are_enforced_by_the_agent() {
 struct FakeClipboard {
     sequence: Mutex<u32>,
     text: Mutex<Option<String>>,
+    reads: AtomicUsize,
 }
 
 impl ClipboardAccess for FakeClipboard {
     fn read_text(&self) -> Result<Option<String>, String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.text.lock().unwrap().clone())
     }
 
@@ -533,6 +535,7 @@ async fn clipboard_text_round_trips_through_the_agent_bridge() {
     let clipboard = Arc::new(FakeClipboard {
         sequence: Mutex::new(1),
         text: Mutex::new(Some("remote".into())),
+        reads: AtomicUsize::new(0),
     });
     let config = AgentConfig {
         agent_id: Uuid::from_u128(0xbbb),
@@ -558,6 +561,51 @@ async fn clipboard_text_round_trips_through_the_agent_bridge() {
     let sequence = client.set_clipboard("host text".into()).await.unwrap();
     assert_eq!(sequence, 2);
     assert_eq!(clipboard.read_text().unwrap(), Some("host text".into()));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversize_clipboard_is_a_business_error_and_sequence_poll_skips_the_text() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let clipboard = Arc::new(FakeClipboard {
+        sequence: Mutex::new(9),
+        text: Mutex::new(Some("x".repeat(2 * 1024 * 1024))),
+        reads: AtomicUsize::new(0),
+    });
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0xccc),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: Some(clipboard.clone()),
+        display: display(1920, 1080),
+        video_source: None,
+        machine_role: None,
+        logger: None,
+    };
+    let server = tokio::spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    let mut client = AgentClient::connect(address, "secret").await.unwrap();
+
+    // Sequence-only poll: no clipboard body is read.
+    assert_eq!(client.get_clipboard_sequence().await.unwrap(), 9);
+    assert_eq!(clipboard.reads.load(Ordering::SeqCst), 0);
+
+    // The oversize body is reported as an error, not a disconnect.
+    let error = client.get_clipboard().await.unwrap_err();
+    assert!(
+        matches!(error, ClientError::Server { ref code, .. } if code == "clipboard_too_large"),
+        "unexpected error: {error:?}"
+    );
+
+    // The same connection keeps working afterwards.
+    assert_eq!(client.get_clipboard_sequence().await.unwrap(), 9);
+    assert_eq!(client.set_clipboard("small".into()).await.unwrap(), 10);
+    client.release_all().await.unwrap();
     server.abort();
 }
 
@@ -897,5 +945,91 @@ async fn video_profile_applied_carries_the_replacement_encoder_first_frame_id() 
         ),
         (1280, 720, 60)
     );
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_timeout_poisons_the_client_instead_of_desynchronizing() {
+    use hive_protocol::control::{decode_control, encode_control, ControlEnvelope};
+    use hive_protocol::{PROTOCOL_VERSION, T_HIVE};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_wire(stream: &mut tokio::net::TcpStream) -> Option<ControlEnvelope> {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.ok()?;
+        let len = u32::from_le_bytes(header) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.ok()?;
+        decode_control(&body[1..]).ok()
+    }
+
+    async fn write_wire(
+        stream: &mut tokio::net::TcpStream,
+        request_id: u32,
+        message: hive_protocol::control::ControlMessage,
+    ) {
+        let payload = encode_control(&ControlEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id,
+            message,
+        })
+        .unwrap();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&u32::try_from(payload.len() + 1).unwrap().to_le_bytes());
+        wire.push(T_HIVE);
+        wire.extend_from_slice(&payload);
+        stream.write_all(&wire).await.unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let hello = read_wire(&mut stream).await.unwrap();
+        write_wire(
+            &mut stream,
+            hello.request_id,
+            hive_protocol::control::ControlMessage::HelloAck {
+                protocol: PROTOCOL_VERSION,
+                accepted: true,
+                reject: None,
+                agent_id: Some(Uuid::from_u128(0xdd)),
+                lease_epoch: Some(7),
+                udp_port: Some(47811),
+                udp_token: Some(1234),
+                display: Some(display(1920, 1080)),
+            },
+        )
+        .await;
+        let _confirm = read_wire(&mut stream).await.unwrap();
+        write_wire(
+            &mut stream,
+            2,
+            hive_protocol::control::ControlMessage::LeaseGranted { lease_epoch: 7 },
+        )
+        .await;
+        // Swallow the profile request and never answer it.
+        let _profile = read_wire(&mut stream).await.unwrap();
+        let mut sink = [0u8; 64];
+        let _ = stream.read(&mut sink).await;
+    });
+
+    let mut client = AgentClient::connect(address, "secret").await.unwrap();
+    let timed_out = client
+        .set_video_profile(VideoProfile::smooth())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(timed_out, ClientError::TimedOut),
+        "expected a timeout, got {timed_out:?}"
+    );
+    // The stream may now be mid-frame; further control traffic must fail
+    // fast instead of parsing whatever bytes arrive next.
+    let after = client.sink_status().await.unwrap_err();
+    assert!(
+        matches!(after, ClientError::InvalidResponse(_)),
+        "poisoned client must refuse further exchanges, got {after:?}"
+    );
+    drop(client);
     server.abort();
 }

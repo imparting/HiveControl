@@ -16,7 +16,7 @@ use hive_protocol::udp::{
 };
 use hive_protocol::video::{AppliedVideoProfile, DisplayMode, VideoProfile};
 use hive_protocol::{HostId, LeaseEpoch, ProtocolError, PROTOCOL_VERSION, T_BYE, T_HIVE};
-use hive_video::{encode_nack_datagram, AssembledFrame, ReassemblyEvent, VideoReceiver};
+use hive_video::{encode_nack_datagrams, AssembledFrame, ReassemblyEvent, VideoReceiver};
 use thiserror::Error;
 use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
@@ -79,6 +79,8 @@ pub enum ClientError {
     Server { code: String, message: String },
     #[error("invalid response from agent: {0}")]
     InvalidResponse(String),
+    #[error("control response timed out")]
+    TimedOut,
     #[error("another host took over control")]
     Kicked,
     #[error("the UDP video stream ended")]
@@ -144,6 +146,14 @@ pub struct AgentClient {
     udp_token: u32,
     udp_sequence: u32,
     sync_waiters: Arc<Mutex<HashMap<u32, oneshot::Sender<()>>>>,
+    /// Set when a receive timed out mid-frame: the TCP byte stream may now
+    /// be positioned mid-envelope, so every later exchange would parse
+    /// garbage. The client refuses further control traffic and the caller
+    /// is expected to drop (and reconnect) it.
+    broken: bool,
+    /// Generation of the last confirmed InputSafe (agents that still send
+    /// generation 0 are accepted for compatibility).
+    last_input_safe_generation: u64,
     keyframe_requested: Arc<AtomicBool>,
     mouse_sender: MouseSender,
     video_rx: mpsc::UnboundedReceiver<AssembledFrame>,
@@ -371,6 +381,8 @@ impl AgentClient {
             udp_token,
             udp_sequence: 1,
             sync_waiters,
+            broken: false,
+            last_input_safe_generation: 0,
             keyframe_requested,
             mouse_sender,
             video_rx,
@@ -397,6 +409,7 @@ impl AgentClient {
     }
 
     pub async fn send_input(&mut self, event: &InputEvent) -> Result<(), ClientError> {
+        self.ensure_usable()?;
         match event {
             InputEvent::MouseAbsolute { .. } | InputEvent::MouseRelative { .. } => {
                 self.mouse_sender.send(event);
@@ -437,6 +450,26 @@ impl AgentClient {
     pub fn take_keyframe_request(&self) -> bool {
         self.keyframe_requested.swap(false, Ordering::AcqRel)
     }
+    fn ensure_usable(&self) -> Result<(), ClientError> {
+        if self.broken {
+            return Err(ClientError::InvalidResponse(
+                "control connection was desynchronized by an earlier timeout".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn receive(&mut self) -> Result<ControlEnvelope, ClientError> {
+        self.ensure_usable()?;
+        let result = receive_control(&mut self.stream).await;
+        if matches!(result, Err(ClientError::TimedOut)) {
+            // The timeout may have fired halfway through a frame; the
+            // stream position is unrecoverable, so poison the client.
+            self.broken = true;
+        }
+        result
+    }
+
     pub async fn recv_video(&mut self) -> Result<AssembledFrame, ClientError> {
         self.video_rx.recv().await.ok_or(ClientError::VideoClosed)
     }
@@ -453,7 +486,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::Paused {
                     lease_epoch,
@@ -489,7 +525,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::VideoProfileApplied {
                     lease_epoch,
@@ -521,7 +560,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::KeyframeRequested { lease_epoch }
                     if lease_epoch == self.lease_epoch.0 =>
@@ -549,7 +591,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::SinkStatus {
                     lease_epoch,
@@ -573,7 +618,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::SinkStatus {
                     lease_epoch,
@@ -597,7 +645,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::DisplayModes {
                     lease_epoch,
@@ -627,7 +678,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::DisplayModeApplied {
                     lease_epoch,
@@ -656,7 +710,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::DisplayModeConfirmed { lease_epoch }
                     if lease_epoch == self.lease_epoch.0 =>
@@ -688,7 +745,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::DisplayModeRolledBack {
                     lease_epoch,
@@ -712,13 +772,46 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::ClipboardText {
                     lease_epoch,
                     sequence,
                     text,
                 } if lease_epoch == self.lease_epoch.0 => return Ok((sequence, text)),
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Polls only the remote clipboard sequence number; the full text is
+    /// fetched with `get_clipboard` only when the sequence changes.
+    pub async fn get_clipboard_sequence(&mut self) -> Result<u32, ClientError> {
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::GetClipboardSequence {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        loop {
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
+            match response.message {
+                ControlMessage::ClipboardSequence {
+                    lease_epoch,
+                    sequence,
+                } if lease_epoch == self.lease_epoch.0 => return Ok(sequence),
                 ControlMessage::Error { code, message } => {
                     return Err(ClientError::Server { code, message });
                 }
@@ -739,7 +832,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::ClipboardApplied {
                     lease_epoch,
@@ -763,7 +859,10 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
             match response.message {
                 ControlMessage::SyncAck { lease_epoch } if lease_epoch == self.lease_epoch.0 => {
                     return Ok(());
@@ -786,11 +885,17 @@ impl AgentClient {
         )
         .await?;
         loop {
-            let response = receive_control(&mut self.stream).await?;
+            let response = self.receive().await?;
             match response.message {
-                ControlMessage::InputSafe { lease_epoch, .. }
-                    if lease_epoch == self.lease_epoch.0 =>
+                ControlMessage::InputSafe {
+                    lease_epoch,
+                    generation,
+                } if lease_epoch == self.lease_epoch.0
+                    && input_safe_matches(generation, self.last_input_safe_generation) =>
                 {
+                    if generation != 0 {
+                        self.last_input_safe_generation = generation;
+                    }
                     return Ok(());
                 }
                 ControlMessage::Error { code, message } => {
@@ -940,8 +1045,12 @@ async fn dispatch_video_events(
                 frames(frame);
             }
             ReassemblyEvent::Nack(nack) => {
-                if let Ok(packet) = encode_nack_datagram(token, &nack) {
-                    let _ = socket.send(&packet).await;
+                // A large loss can need far more indices than fit in one
+                // datagram; send them as several bounded datagrams.
+                if let Ok(packets) = encode_nack_datagrams(token, &nack) {
+                    for packet in packets {
+                        let _ = socket.send(&packet).await;
+                    }
                 }
             }
             ReassemblyEvent::NeedKeyframe => {
@@ -1006,7 +1115,7 @@ async fn send_control(
 async fn receive_control(stream: &mut TcpStream) -> Result<ControlEnvelope, ClientError> {
     let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(stream))
         .await
-        .map_err(|_| ClientError::InvalidResponse("control response timed out".into()))??;
+        .map_err(|_| ClientError::TimedOut)??;
     if frame.kind == T_BYE {
         return Err(ClientError::Kicked);
     }
@@ -1016,6 +1125,22 @@ async fn receive_control(stream: &mut TcpStream) -> Result<ControlEnvelope, Clie
         ));
     }
     Ok(decode_control(&frame.payload)?)
+}
+
+/// A response belongs to the pending request when it carries the request's
+/// id. Unsolicited agent events use id 0 and are handled by the callers'
+/// match arms (or discarded there); a nonzero mismatched id is a late
+/// response to an earlier, already-timed-out request and must never be
+/// accepted as this request's result.
+fn response_matches(response: &ControlEnvelope, expected_request_id: u32) -> bool {
+    response.request_id == 0 || response.request_id == expected_request_id
+}
+
+/// InputSafe confirmations carry a per-release generation so a stale
+/// confirmation from a previous release cannot satisfy the current one.
+/// Generation 0 is the legacy value sent by older Agents and is accepted.
+fn input_safe_matches(generation: u64, last_confirmed: u64) -> bool {
+    generation == 0 || generation == last_confirmed.wrapping_add(1)
 }
 
 impl From<std::io::Error> for ClientError {
@@ -1073,5 +1198,38 @@ mod clock_sync_tests {
         clock.add_sample(5_000, 400);
         clock.add_sample(300, -25);
         assert_eq!(clock.host_to_local(1_000), Some(1_025));
+    }
+}
+
+#[cfg(test)]
+mod response_filter_tests {
+    use super::*;
+    use hive_protocol::control::ControlMessage;
+
+    fn envelope(request_id: u32) -> ControlEnvelope {
+        ControlEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id,
+            message: ControlMessage::SyncAck { lease_epoch: 1 },
+        }
+    }
+
+    #[test]
+    fn mismatched_nonzero_request_ids_are_rejected() {
+        assert!(response_matches(&envelope(7), 7));
+        assert!(!response_matches(&envelope(6), 7));
+        // Unsolicited events carry id 0 and stay routable.
+        assert!(response_matches(&envelope(0), 7));
+    }
+
+    #[test]
+    fn stale_input_safe_generations_are_rejected() {
+        assert!(input_safe_matches(1, 0));
+        assert!(!input_safe_matches(1, 1), "replay of the last confirmation");
+        assert!(input_safe_matches(2, 1));
+        assert!(
+            input_safe_matches(0, 5),
+            "legacy generation 0 stays accepted"
+        );
     }
 }
