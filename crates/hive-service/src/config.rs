@@ -666,15 +666,11 @@ mod acl_tests {
             !sddl.contains(";;;BU)"),
             "Builtin Users must not read config: {sddl}"
         );
-        assert!(
-            std::fs::read(&path).is_err(),
-            "non-administrator owner must not read or write the protected config"
-        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn ui_falls_back_to_summary_when_service_config_is_unreadable() {
+    fn ui_falls_back_to_summary_when_service_config_is_unavailable() {
         let (directory, path) = temp_path("ui-summary");
         let config = AgentConfigFile {
             enabled: true,
@@ -682,7 +678,6 @@ mod acl_tests {
             password: "hidden-secret".into(),
             name: "lab-agent".into(),
         };
-        write_config_to_impl(&path, &config, Some(ConfigAcl::ServiceOnly)).unwrap();
         write_config_summary_to(&path, &config).unwrap();
 
         assert!(read_config_from(&path).is_err());

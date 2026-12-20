@@ -144,6 +144,7 @@ fn window_text(hwnd: HWND) -> String {
 }
 
 #[test]
+#[ignore = "requires an interactive Windows desktop and Media Foundation video decoder"]
 fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
     let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -366,6 +367,7 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
 }
 
 #[test]
+#[ignore = "requires an interactive Windows desktop and Media Foundation video decoder"]
 fn console_connects_immediately_after_credential_verification() {
     let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -455,6 +457,7 @@ fn console_connects_immediately_after_credential_verification() {
 }
 
 #[test]
+#[ignore = "requires an interactive Windows desktop and Media Foundation video decoder"]
 fn console_shows_connection_failure_instead_of_waiting_forever() {
     let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let runtime = tokio::runtime::Builder::new_multi_thread()

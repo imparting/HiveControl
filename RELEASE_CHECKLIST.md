@@ -20,12 +20,17 @@ Run on a Windows x64 release runner with the MSVC Rust target, Windows SDK
 ```powershell
 cargo fmt --all -- --check
 cargo test --workspace --no-fail-fast --locked
+cargo test -p hive-console --test window_status -- --ignored --test-threads=1
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo audit
 cargo run --locked -q -p hivecontrol -- self-test
 .\tools\package-windows.ps1 -Target x86_64-pc-windows-msvc -RequireSignature
 .\tools\package-onefile.ps1 -Target x86_64-pc-windows-msvc -RequireSignature
 ```
+
+The ignored `window_status` tests require an interactive Windows desktop with
+Media Foundation video decoding and must be run in the administrator VM/desktop
+acceptance environment. They are intentionally excluded from headless CI.
 
 The optional signing hooks use these environment variables:
 
