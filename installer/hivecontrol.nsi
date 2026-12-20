@@ -56,10 +56,10 @@ Section "HiveControl" SecMain
     IfFileExists "$0\HiveControl\agent.json" +2 0
         CopyFiles /SILENT "default-agent.json" "$0\HiveControl\agent.json"
 
-    ; Keep the plaintext Agent password out of reach of standard users. The UI
+    ; Keep the plaintext Agent password out of reach of standard users: agent.json is restricted to SYSTEM and Administrators (no Users RX). The UI
     ; is expected to request elevation before changing the Agent configuration.
     nsExec::ExecToLog 'icacls "$0\HiveControl" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q'
-    nsExec::ExecToLog 'icacls "$0\HiveControl\agent.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F *S-1-5-32-545:RX /Q'
+    nsExec::ExecToLog 'icacls "$0\HiveControl\agent.json" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F /Q'
     nsExec::ExecToLog 'icacls "$0\HiveControl\logs" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q'
 
     nsExec::ExecToLog 'sc.exe create ${SERVICE_NAME} binPath= "\"$INSTDIR\${APP_EXE}\" service" start= auto DisplayName= "HiveControl Agent"'

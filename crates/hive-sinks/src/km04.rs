@@ -52,6 +52,10 @@ pub struct Km04Translator {
 }
 
 impl Km04Translator {
+    pub fn set_screen(&mut self, screen: DisplayGeometry) {
+        self.screen = screen;
+    }
+
     pub fn new(screen: DisplayGeometry) -> Self {
         Self {
             screen,
@@ -579,6 +583,17 @@ impl<B: Km04Backend + 'static> Km04Sink<B> {
     pub fn error_count(&self) -> u32 {
         self.error_count.load(Ordering::Relaxed)
     }
+
+    pub fn set_display_geometry(&self, width: u32, height: u32) {
+        self.state
+            .lock()
+            .unwrap()
+            .translator
+            .set_screen(DisplayGeometry {
+                width: width.max(1),
+                height: height.max(1),
+            });
+    }
 }
 
 impl<B: Km04Backend + 'static> Drop for Km04Sink<B> {
@@ -593,6 +608,10 @@ impl<B: Km04Backend + 'static> Drop for Km04Sink<B> {
 }
 
 impl<B: Km04Backend + 'static> InputSink for Km04Sink<B> {
+    fn set_display_geometry(&self, _origin_x: i32, _origin_y: i32, width: u32, height: u32) {
+        Km04Sink::set_display_geometry(self, width, height)
+    }
+
     fn kind(&self) -> SinkKind {
         SinkKind::Km04
     }
@@ -684,6 +703,18 @@ mod tests {
             absolute_target: None,
             faulted: false,
         }
+    }
+
+    #[test]
+    fn translator_pixels_follow_display_geometry_updates() {
+        let mut translator = Km04Translator::new(screen());
+        assert_eq!(translator.pixels(65535, 65535), (1919, 1079));
+        translator.set_screen(DisplayGeometry {
+            width: 1280,
+            height: 720,
+        });
+        assert_eq!(translator.pixels(65535, 65535), (1279, 719));
+        assert_eq!(translator.pixels(0, 0), (0, 0));
     }
 
     #[test]

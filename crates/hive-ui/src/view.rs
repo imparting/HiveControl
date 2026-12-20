@@ -91,6 +91,7 @@ fn local_agent_address(listen: &str, port: u16) -> String {
 
 struct LocalAgent {
     child: Option<std::process::Child>,
+    stop_file: std::path::PathBuf,
 }
 
 impl LocalAgent {
@@ -99,21 +100,52 @@ impl LocalAgent {
 
         let exe = std::env::current_exe().context("resolve current executable")?;
         let config = hive_service::config::config_path();
+        let stop_file = std::env::temp_dir()
+            .join("HiveControl")
+            .join(format!("worker-stop-ui-{}.flag", std::process::id()));
+        if let Some(parent) = stop_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&stop_file);
         let mut command = std::process::Command::new(exe);
-        command.arg("session-worker").arg("--config").arg(config);
+        command
+            .arg("session-worker")
+            .arg("--config")
+            .arg(config)
+            .arg("--stop-file")
+            .arg(&stop_file);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(CREATE_NO_WINDOW);
         }
         let child = command.spawn().context("spawn local Agent worker")?;
-        Ok(Self { child: Some(child) })
+        Ok(Self {
+            child: Some(child),
+            stop_file,
+        })
     }
 
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Ask the worker to shut down gracefully (it releases held
+            // input first); escalate to kill only after the grace period.
+            let _ = std::fs::write(&self.stop_file, "");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&self.stop_file);
         }
     }
 
@@ -152,6 +184,73 @@ fn agent_service_installed() -> bool {
 #[cfg(not(windows))]
 fn agent_service_installed() -> bool {
     false
+}
+
+#[allow(dead_code)]
+fn sc_query_indicates_running(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.contains("STATE") && line.contains("RUNNING"))
+}
+
+#[cfg(windows)]
+fn agent_service_running() -> bool {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = std::process::Command::new("sc.exe");
+    command.args(["query", "HiveControlAgent"]);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command.output().is_ok_and(|output| {
+        output.status.success()
+            && sc_query_indicates_running(&String::from_utf8_lossy(&output.stdout))
+    })
+}
+
+#[cfg(not(windows))]
+fn agent_service_running() -> bool {
+    false
+}
+
+/// Requests an elevated `sc start` for the installed-but-stopped service.
+/// Returns true when the elevation prompt was accepted.
+#[cfg(windows)]
+fn request_service_start() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let operation: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let file: Vec<u16> = "sc.exe".encode_utf16().chain(std::iter::once(0)).collect();
+    let params: Vec<u16> = "start HiveControlAgent"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    result.0 as isize > 32
+}
+
+#[cfg(not(windows))]
+fn request_service_start() -> bool {
+    false
+}
+
+/// Local-device test for discovery results. The name-only fallback applies
+/// merely to loopback replies (our own broadcast heard locally); a remote
+/// machine that merely shares our computer name must stay visible.
+fn device_is_local(address: &str, name: &str, local_address: &str, local_name: &str) -> bool {
+    normalize_agent_address(address) == local_address
+        || (address.starts_with("127.")
+            && !local_name.is_empty()
+            && name.eq_ignore_ascii_case(local_name))
 }
 
 enum SaveOutcome {
@@ -438,7 +537,11 @@ impl MainView {
         cx: &mut Context<Self>,
         tray: Option<TrayHandle>,
     ) -> Self {
-        let service_managed = agent_service_installed();
+        // Installed is not enough: a stopped service must be started
+        // (with elevation) or treated as unmanaged, otherwise the Agent
+        // silently stays offline forever.
+        let service_managed =
+            agent_service_installed() && (agent_service_running() || request_service_start());
         let connections = SavedConnections::load();
         let workspaces = Workspaces::load();
         let agent_config = read_config();
@@ -576,8 +679,7 @@ impl MainView {
     fn is_local_device(&self, device: &DiscoveredDevice, cx: &Context<Self>) -> bool {
         let local_address = local_agent_address(&self.agent_listen, self.model.agent_port);
         let local_name = self.agent_name.read(cx).value().trim().to_owned();
-        normalize_agent_address(&device.address) == local_address
-            || (!local_name.is_empty() && device.name.eq_ignore_ascii_case(&local_name))
+        device_is_local(&device.address, &device.name, &local_address, &local_name)
     }
 
     fn on_message(&mut self, message: UiMessage, window: &mut Window, cx: &mut Context<Self>) {
@@ -2988,4 +3090,43 @@ fn verify_many_blocking(devices: Vec<VerifiedDeviceResult>) -> Vec<VerifiedDevic
         });
         join_all(futures).await
     })
+}
+
+#[cfg(test)]
+mod service_state_tests {
+    use super::{device_is_local, sc_query_indicates_running};
+
+    #[test]
+    fn sc_query_state_parsing_distinguishes_running_from_stopped() {
+        let running = "        STATE              : 4  RUNNING";
+        let stopped = "        STATE              : 1  STOPPED";
+        assert!(sc_query_indicates_running(running));
+        assert!(!sc_query_indicates_running(stopped));
+        assert!(!sc_query_indicates_running(""));
+    }
+
+    #[test]
+    fn same_name_remote_device_is_not_local() {
+        // Address identity wins regardless of name.
+        assert!(device_is_local(
+            "192.168.1.20:47810",
+            "OTHER",
+            "192.168.1.20:47810",
+            "MINE"
+        ));
+        // A same-named remote machine stays visible.
+        assert!(!device_is_local(
+            "192.168.1.21:47810",
+            "MINE",
+            "192.168.1.20:47810",
+            "MINE"
+        ));
+        // The loopback self-reply keeps the name fallback.
+        assert!(device_is_local(
+            "127.0.0.1:47810",
+            "mine",
+            "192.168.1.20:47810",
+            "MINE"
+        ));
+    }
 }

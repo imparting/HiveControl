@@ -1,7 +1,7 @@
 use hive_protocol::udp::{decode_datagram, Datagram, U_NACK};
 use hive_video::{
-    decode_nack_datagram, decode_video_datagram, fragment_frame, Reassembler, ReassemblyEvent,
-    VideoError,
+    decode_nack_datagram, decode_video_datagram, encode_nack_datagrams, fragment_frame, Nack,
+    Reassembler, ReassemblyEvent, VideoError,
 };
 
 fn payload(bytes: usize) -> Vec<u8> {
@@ -34,7 +34,7 @@ fn fragments_use_uulan_header_and_reassemble_in_order() {
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].id, 9);
     assert!(delivered[0].key);
-    assert_eq!(delivered[0].data, data);
+    assert_eq!(&*delivered[0].data, data.as_slice());
 }
 
 #[test]
@@ -59,7 +59,9 @@ fn out_of_order_and_duplicate_fragments_are_handled_without_corruption() {
         .unwrap()
         .is_empty());
     let events = reassembler.ingest(packets[1].clone(), 0).unwrap();
-    assert!(matches!(&events[..], [ReassemblyEvent::Frame(frame)] if frame.data == data));
+    assert!(
+        matches!(&events[..], [ReassemblyEvent::Frame(frame)] if &*frame.data == data.as_slice())
+    );
 }
 
 #[test]
@@ -92,7 +94,7 @@ fn missing_fragments_generate_a_nack_and_retransmission_completes_the_frame() {
     let events = reassembler.ingest(packets[1].clone(), 26).unwrap();
     assert!(events
         .iter()
-        .any(|event| matches!(event, ReassemblyEvent::Frame(frame) if frame.id == 42 && frame.data == data)));
+        .any(|event| matches!(event, ReassemblyEvent::Frame(frame) if frame.id == 42 && &*frame.data == data.as_slice())));
 }
 
 #[test]
@@ -113,7 +115,7 @@ fn initial_prediction_frames_wait_for_a_complete_keyframe() {
         .collect();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].id, 2);
-    assert_eq!(frames[0].data, b"keyframe");
+    assert_eq!(&*frames[0].data, b"keyframe");
 }
 
 #[test]
@@ -200,7 +202,7 @@ fn sender_history_answers_nacks_and_receiver_recovers_the_frame() {
         .collect();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].id, 0);
-    assert_eq!(frames[0].data, data);
+    assert_eq!(&*frames[0].data, data.as_slice());
 }
 
 #[test]
@@ -269,6 +271,27 @@ fn stalled_frame_requests_a_fresh_keyframe_instead_of_freezing() {
         .unwrap();
     assert!(matches!(
         events.as_slice(),
-        [ReassemblyEvent::Frame(frame)] if frame.id == 21 && frame.data == b"fresh key"
+        [ReassemblyEvent::Frame(frame)] if frame.id == 21 && &*frame.data == b"fresh key"
     ));
+}
+
+#[test]
+fn large_nacks_are_split_into_bounded_datagrams() {
+    let nack = Nack {
+        frame_id: 42,
+        indices: (0..600).collect(),
+    };
+    let datagrams = encode_nack_datagrams(5, &nack).unwrap();
+    assert_eq!(datagrams.len(), 3);
+    let mut joined = Vec::new();
+    for datagram in &datagrams {
+        assert!(
+            datagram.len() < 2048,
+            "each chunk must fit the UDP receive buffer"
+        );
+        let decoded = decode_nack_datagram(&decode_datagram(datagram).unwrap()).unwrap();
+        assert!(decoded.indices.len() <= 256);
+        joined.extend(decoded.indices);
+    }
+    assert_eq!(joined, nack.indices);
 }

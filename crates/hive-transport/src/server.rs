@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,9 +26,24 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use uuid::Uuid;
 
-use crate::{read_frame, write_frame, TransportError};
+use crate::{read_frame, read_frame_limited, write_frame, TransportError};
 
 const FORCE_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Pre-authentication peers get only this long to deliver the Hello (and
+/// the claim confirmation) frame.
+const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frame payload ceiling before authentication completes. A Hello needs
+/// only a few hundred bytes; this still leaves ample room for long host
+/// names and passwords while capping the pre-auth allocation per
+/// connection at ~16 KiB instead of ~1 MiB.
+const PRE_AUTH_MAX_FRAME: usize = 16 * 1024;
+/// An established control connection that stays silent this long is
+/// treated as gone (the console polls sink status every 2 s, so a live
+/// session never approaches this). Without it, a Host that vanishes
+/// without FIN/RST would hold the lease forever.
+const ACTIVE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Hard cap on simultaneous TCP connections handled by the Agent.
+const MAX_TCP_CONNECTIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoRateTargets {
@@ -189,6 +204,16 @@ struct AgentRuntime {
     role_guard: Mutex<Option<(LeaseEpoch, RoleGuard)>>,
     input_fenced: AtomicBool,
     absolute_sequence: Mutex<AbsoluteSequenceGate>,
+    auth_failures: Mutex<std::collections::HashMap<IpAddr, VecDeque<Instant>>>,
+    /// UDP input is applied on a dedicated blocking worker so a slow sink
+    /// (KM04 cursor convergence can take seconds) cannot stall the UDP
+    /// receive loop that also carries NACKs, hellos and clock sync.
+    input_tx: Mutex<Option<mpsc::UnboundedSender<InputEvent>>>,
+    input_enqueued: AtomicU64,
+    // Arc'd so the blocking worker can hold the counter alone; holding the
+    // whole runtime (and hence the sender) from inside the worker would
+    // self-deadlock runtime shutdown.
+    input_applied: Arc<AtomicU64>,
 }
 
 impl AgentRuntime {
@@ -199,6 +224,10 @@ impl AgentRuntime {
             role_guard: Mutex::new(None),
             input_fenced: AtomicBool::new(false),
             absolute_sequence: Mutex::new(AbsoluteSequenceGate::default()),
+            auth_failures: Mutex::new(std::collections::HashMap::new()),
+            input_tx: Mutex::new(None),
+            input_enqueued: AtomicU64::new(0),
+            input_applied: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -239,6 +268,77 @@ impl AgentRuntime {
         let mut guard = self.role_guard.lock().unwrap();
         if guard.as_ref().is_some_and(|(current, _)| *current == epoch) {
             *guard = None;
+        }
+    }
+
+    /// Tears down an activated lease completely: drops the active peer,
+    /// disconnects the coordinator lease, releases held input when the
+    /// lease actually disconnected, and drops the machine role guard.
+    /// Every path that activated a lease must run through here, including
+    /// failures after activation (for example a failed LeaseGranted send);
+    /// otherwise the coordinator's active lease would leak forever because
+    /// `Coordinator::expire` never expires an active lease.
+    fn cleanup_active(
+        &self,
+        host_id: HostId,
+        epoch: LeaseEpoch,
+        sink: &Arc<dyn InputSink>,
+    ) -> bool {
+        self.remove_active_if(epoch);
+        let disconnected = {
+            let mut coordinator = self.coordinator.lock().unwrap();
+            coordinator.disconnect(host_id, epoch, now_ms()).is_ok()
+        };
+        if disconnected {
+            let _ = sink.release_all();
+        }
+        self.remove_role_guard_if(epoch);
+        disconnected
+    }
+
+    /// Records a failed authentication attempt from `source_ip` and
+    /// returns the delay the caller should observe before answering, so
+    /// password guessing is progressively throttled per source.
+    fn record_auth_failure(&self, source_ip: IpAddr) -> Duration {
+        let now = Instant::now();
+        let mut failures = self.auth_failures.lock().unwrap();
+        let window = failures.entry(source_ip).or_default();
+        while window
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+        {
+            window.pop_front();
+        }
+        window.push_back(now);
+        auth_failure_delay(window.len() as u32)
+    }
+
+    fn set_input_sender(&self, sender: mpsc::UnboundedSender<InputEvent>) {
+        *self.input_tx.lock().unwrap() = Some(sender);
+    }
+
+    /// Queues an event for the blocking input worker. Returns false when
+    /// no worker is attached or the queue is closed, in which case the
+    /// caller applies the event inline (the pre-worker behaviour).
+    fn enqueue_input(&self, event: InputEvent) -> bool {
+        self.input_enqueued.fetch_add(1, Ordering::SeqCst);
+        let sender = self.input_tx.lock().unwrap().clone();
+        match sender {
+            Some(sender) => sender.send(event).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Waits until every input queued so far has been applied by the
+    /// blocking worker (bounded; a wedged sink must not stall barriers
+    /// forever). Used by both sync barriers so their ordering guarantee
+    /// ("everything sent before the barrier has been applied") survives
+    /// the worker queue.
+    async fn wait_input_drained(&self) {
+        let target = self.input_enqueued.load(Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.input_applied.load(Ordering::SeqCst) < target && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -424,16 +524,52 @@ pub async fn serve_agent_with_udp(
     config: AgentConfig,
 ) -> Result<(), TransportError> {
     let runtime = Arc::new(AgentRuntime::new());
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
+    runtime.set_input_sender(input_tx);
+    let worker_config = config.clone();
+    let applied_counter = Arc::clone(&runtime.input_applied);
+    tokio::task::spawn_blocking(move || {
+        while let Some(event) = input_rx.blocking_recv() {
+            if let Err(error) = worker_config.sink.apply(&event) {
+                agent_log(
+                    &worker_config,
+                    "error",
+                    "sink_failed",
+                    &format!("UDP input sink failed: {error}"),
+                );
+            }
+            applied_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
     let udp_port = udp.local_addr()?.port();
-    let mut datagram = [0u8; 2048];
+    // Sized for the largest datagram the protocol can legitimately carry:
+    // chunked NACKs stay far below this, and an oversize datagram must not
+    // be truncated into a silently undecodable prefix.
+    let mut datagram = vec![0u8; 16 * 1024];
+    let connection_permits = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CONNECTIONS));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, source) = accepted?;
+                // A transient accept failure (for example file-descriptor
+                // exhaustion under a connection flood) must not kill the
+                // listener: log it, back off briefly, and keep serving.
+                let (stream, source) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        agent_log(&config, "warn", "accept_failed", &error.to_string());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = connection_permits.clone().try_acquire_owned() else {
+                    agent_log(&config, "warn", "connection_rejected", "too many concurrent TCP connections");
+                    continue;
+                };
                 let config = config.clone();
                 let runtime = runtime.clone();
                 let media = udp.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_connection(stream, source.ip(), udp_port, media, config, runtime).await;
                 });
             }
@@ -498,6 +634,7 @@ async fn handle_udp_datagram(
         return;
     }
     if packet.kind == U_SYNC {
+        runtime.wait_input_drained().await;
         if let Ok(reply) = encode_datagram(&Datagram {
             flags: 0,
             token: packet.token,
@@ -539,7 +676,7 @@ async fn handle_udp_datagram(
         coordinator.is_controller(host_id, epoch)
             && coordinator.active().is_some_and(|lease| !lease.paused)
     };
-    if active {
+    if active && !runtime.enqueue_input(event.clone()) {
         if let Err(error) = config.sink.apply(&event) {
             agent_log(
                 config,
@@ -548,6 +685,7 @@ async fn handle_udp_datagram(
                 &format!("UDP input sink failed: {error}"),
             );
         }
+        runtime.input_applied.fetch_add(1, Ordering::SeqCst);
     }
 }
 async fn handle_connection(
@@ -561,7 +699,12 @@ async fn handle_connection(
     let (mut reader, writer) = stream.into_split();
     let sender = ConnectionSender::new(writer);
 
-    let first = read_frame(&mut reader).await?;
+    let first = tokio::time::timeout(
+        AUTH_READ_TIMEOUT,
+        read_frame_limited(&mut reader, PRE_AUTH_MAX_FRAME),
+    )
+    .await
+    .map_err(|_| TransportError::UnexpectedControl("authentication timed out".into()))??;
     let envelope = decode_control_frame(&first)?;
     let request_id = envelope.request_id;
     let (host_id, host_name, password, force) = match envelope.message {
@@ -599,7 +742,11 @@ async fn handle_connection(
         }
     };
 
-    if password != config.password {
+    if !constant_time_eq(password.as_bytes(), config.password.as_bytes()) {
+        let delay = runtime.record_auth_failure(source_ip);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         agent_log(
             &config,
             "warn",
@@ -698,9 +845,12 @@ async fn handle_connection(
         )
         .await?;
 
-    let confirm = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader))
-        .await
-        .map_err(|_| TransportError::UnexpectedControl("claim confirmation timed out".into()))??;
+    let confirm = tokio::time::timeout(
+        AUTH_READ_TIMEOUT,
+        read_frame_limited(&mut reader, PRE_AUTH_MAX_FRAME),
+    )
+    .await
+    .map_err(|_| TransportError::UnexpectedControl("claim confirmation timed out".into()))??;
     let confirm = decode_control_frame(&confirm)?;
     match confirm.message {
         ControlMessage::ClaimConfirm { lease_epoch } if lease_epoch == epoch.0 => {}
@@ -756,14 +906,23 @@ async fn handle_connection(
                 "lease_activated",
                 &format!("host={} epoch={} force={force}", host_id.0, epoch.0),
             );
-            sender
+            // The lease is active from this point on. If confirming it to
+            // the peer fails (peer just went away), run the full teardown
+            // instead of leaking the active lease, coordinator entry and
+            // role guard until the Agent process restarts.
+            if sender
                 .send_control(
                     confirm.request_id,
                     ControlMessage::LeaseGranted {
                         lease_epoch: epoch.0,
                     },
                 )
-                .await?;
+                .await
+                .is_err()
+            {
+                let _ = runtime.cleanup_active(host_id, epoch, &config.sink);
+                return Ok(());
+            }
             run_active_connection(
                 reader,
                 sender,
@@ -833,14 +992,23 @@ async fn handle_connection(
                 "lease_takeover",
                 &format!("host={} epoch={} force={force}", host_id.0, epoch.0),
             );
-            sender
+            // The lease is active from this point on. If confirming it to
+            // the peer fails (peer just went away), run the full teardown
+            // instead of leaking the active lease, coordinator entry and
+            // role guard until the Agent process restarts.
+            if sender
                 .send_control(
                     confirm.request_id,
                     ControlMessage::LeaseGranted {
                         lease_epoch: epoch.0,
                     },
                 )
-                .await?;
+                .await
+                .is_err()
+            {
+                let _ = runtime.cleanup_active(host_id, epoch, &config.sink);
+                return Ok(());
+            }
             run_active_connection(
                 reader,
                 sender,
@@ -982,11 +1150,7 @@ async fn run_active_connection(
     if let Some(video_task) = video_task {
         video_task.abort();
     }
-    runtime.remove_active_if(epoch);
-    let disconnected = {
-        let mut coordinator = runtime.coordinator.lock().unwrap();
-        coordinator.disconnect(host_id, epoch, now_ms()).is_ok()
-    };
+    let disconnected = runtime.cleanup_active(host_id, epoch, &config.sink);
     agent_log(
         &config,
         if result.is_ok() { "info" } else { "warn" },
@@ -1002,13 +1166,10 @@ async fn run_active_connection(
             }
         ),
     );
-    if disconnected {
-        let _ = config.sink.release_all();
-    }
-    runtime.remove_role_guard_if(epoch);
     if let Some(previous) = take_pending_display(&display_state) {
         if let Some(control) = &config.display_control {
-            let _ = control.restore(&previous);
+            let control = Arc::clone(control);
+            let _ = tokio::task::spawn_blocking(move || control.restore(&previous)).await;
         }
     }
     result
@@ -1391,11 +1552,17 @@ async fn active_loop(
     epoch: LeaseEpoch,
     display_state: &Arc<Mutex<DisplayRollback>>,
 ) -> Result<(), TransportError> {
+    let mut release_generation: u64 = 0;
     loop {
-        let frame = match read_frame(reader).await {
-            Ok(frame) => frame,
-            Err(TransportError::ConnectionClosed) => return Ok(()),
-            Err(error) => return Err(error),
+        let read = tokio::time::timeout(ACTIVE_READ_TIMEOUT, read_frame(reader)).await;
+        let frame = match read {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(TransportError::ConnectionClosed)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            // Silent for ACTIVE_READ_TIMEOUT: the peer is presumed gone
+            // (closed without FIN/RST, or partitioned). Returning here
+            // lets the caller tear the lease down and release held input.
+            Err(_) => return Ok(()),
         };
 
         if !controller_matches(runtime, host_id, epoch) {
@@ -1439,82 +1606,93 @@ async fn active_loop(
                         lease_epoch,
                         profile,
                     } if lease_epoch == epoch.0 => {
-                        let display = config
-                            .display_control
-                            .as_ref()
-                            .and_then(|control| control.modes().ok().map(|(current, _)| current))
-                            .unwrap_or(config.display);
-                        match negotiate(&profile, &display) {
-                            Ok(negotiated) => {
-                                // Wait until the capture thread has actually rebuilt its
-                                // encoder before acknowledging the profile. Fire-and-forget
-                                // acknowledgment let failures silently restart with the old
-                                // profile while the Host HUD claimed the new one was active.
-                                let applied = if let Some(source) = &config.video_source {
-                                    let set_profile = Arc::clone(&source.set_profile);
-                                    tokio::task::spawn_blocking(move || set_profile(profile))
-                                        .await
-                                        .unwrap_or_else(|error| {
-                                            Err(format!("video profile worker failed: {error}"))
-                                        })
-                                } else {
-                                    Ok(None)
-                                };
-                                match applied {
-                                    Ok(first_frame_id) => {
-                                        if let Some(source) = &config.video_source {
-                                            source.set_rate_targets(
-                                                negotiated.fps as u32,
-                                                negotiated.max_kbps,
+                        // Run the (potentially seconds-long) encoder rebuild
+                        // in a background task instead of awaiting it here:
+                        // the control loop must stay responsive meanwhile,
+                        // above all to ReleaseAll. The reply carries this
+                        // request's id, and a builder timeout cancels the
+                        // pending build (media-layer generation gate), so a
+                        // late install cannot desync Host and Agent state.
+                        let task_config = config.clone();
+                        let task_sender = sender.clone();
+                        let request_id = control.request_id;
+                        let epoch_value = epoch.0;
+                        tokio::spawn(async move {
+                            let display = task_config
+                                .display_control
+                                .as_ref()
+                                .and_then(|control| {
+                                    control.modes().ok().map(|(current, _)| current)
+                                })
+                                .unwrap_or(task_config.display);
+                            match negotiate(&profile, &display) {
+                                Ok(negotiated) => {
+                                    let applied = if let Some(source) = &task_config.video_source {
+                                        let set_profile = Arc::clone(&source.set_profile);
+                                        tokio::task::spawn_blocking(move || set_profile(profile))
+                                            .await
+                                            .unwrap_or_else(|error| {
+                                                Err(format!("video profile worker failed: {error}"))
+                                            })
+                                    } else {
+                                        Ok(None)
+                                    };
+                                    match applied {
+                                        Ok(first_frame_id) => {
+                                            if let Some(source) = &task_config.video_source {
+                                                source.set_rate_targets(
+                                                    negotiated.fps as u32,
+                                                    negotiated.max_kbps,
+                                                );
+                                            }
+                                            agent_log(
+                                                &task_config,
+                                                "info",
+                                                "video_profile",
+                                                &format!(
+                                                    "applied {profile:?} -> {negotiated:?} first_frame_id={first_frame_id:?}"
+                                                ),
                                             );
+                                            let _ = task_sender
+                                                .send_control(
+                                                    request_id,
+                                                    ControlMessage::VideoProfileApplied {
+                                                        lease_epoch: epoch_value,
+                                                        profile,
+                                                        negotiated,
+                                                        first_frame_id,
+                                                    },
+                                                )
+                                                .await;
                                         }
-                                        agent_log(
-                                            config,
-                                            "info",
-                                            "video_profile",
-                                            &format!(
-                                                "applied {profile:?} -> {negotiated:?} first_frame_id={first_frame_id:?}"
-                                            ),
-                                        );
-                                        sender
-                                            .send_control(
-                                                control.request_id,
-                                                ControlMessage::VideoProfileApplied {
-                                                    lease_epoch: epoch.0,
-                                                    profile,
-                                                    negotiated,
-                                                    first_frame_id,
-                                                },
-                                            )
-                                            .await?;
-                                    }
-                                    Err(error) => {
-                                        agent_log(
-                                            config,
-                                            "error",
-                                            "video_profile_failed",
-                                            &format!("{profile:?}: {error}"),
-                                        );
-                                        sender
-                                            .send_error(
-                                                control.request_id,
+                                        Err(error) => {
+                                            agent_log(
+                                                &task_config,
+                                                "error",
                                                 "video_profile_failed",
-                                                &error,
-                                            )
-                                            .await?;
+                                                &format!("{profile:?}: {error}"),
+                                            );
+                                            let _ = task_sender
+                                                .send_error(
+                                                    request_id,
+                                                    "video_profile_failed",
+                                                    &error,
+                                                )
+                                                .await;
+                                        }
                                     }
                                 }
+                                Err(error) => {
+                                    let _ = task_sender
+                                        .send_error(
+                                            request_id,
+                                            "invalid_video_profile",
+                                            &error.to_string(),
+                                        )
+                                        .await;
+                                }
                             }
-                            Err(error) => {
-                                sender
-                                    .send_error(
-                                        control.request_id,
-                                        "invalid_video_profile",
-                                        &error.to_string(),
-                                    )
-                                    .await?;
-                            }
-                        }
+                        });
                     }
                     ControlMessage::RequestKeyframe { lease_epoch } if lease_epoch == epoch.0 => {
                         if let Some(source) = &config.video_source {
@@ -1534,7 +1712,10 @@ async fn active_loop(
                         selection,
                     } if lease_epoch == epoch.0 => {
                         let result = if let Some(control) = &config.sink_control {
-                            control.switch(selection)
+                            let control = Arc::clone(control);
+                            tokio::task::spawn_blocking(move || control.switch(selection))
+                                .await
+                                .unwrap_or(Err(hive_sinks::SinkError::Unavailable))
                         } else if selection == SinkSelection::Software {
                             Ok(SinkStatus {
                                 desired: selection,
@@ -1656,7 +1837,14 @@ async fn active_loop(
                                 .await?;
                             continue;
                         };
-                        match display_control.apply(&mode) {
+                        let apply_control = Arc::clone(&display_control);
+                        let applied =
+                            tokio::task::spawn_blocking(move || apply_control.apply(&mode)).await;
+                        let applied = match applied {
+                            Ok(result) => result,
+                            Err(error) => Err(format!("display worker failed: {error}")),
+                        };
+                        match applied {
                             Ok((previous, current)) => {
                                 let generation = {
                                     let mut state = display_state.lock().unwrap();
@@ -1683,7 +1871,12 @@ async fn active_loop(
                                             }
                                         };
                                         if let Some(previous) = previous {
-                                            if control.restore(&previous).is_ok() {
+                                            let restore_control = Arc::clone(&control);
+                                            let restored = tokio::task::spawn_blocking(move || {
+                                                restore_control.restore(&previous)
+                                            })
+                                            .await;
+                                            if matches!(restored, Ok(Ok(()))) {
                                                 let _ = sender
                                                     .send_control(
                                                         0,
@@ -1752,7 +1945,15 @@ async fn active_loop(
                                 .await?;
                             continue;
                         };
-                        match display_control.restore(&previous) {
+                        let restore_control = Arc::clone(display_control);
+                        let restored =
+                            tokio::task::spawn_blocking(move || restore_control.restore(&previous))
+                                .await;
+                        let restored = match restored {
+                            Ok(result) => result,
+                            Err(error) => Err(format!("display worker failed: {error}")),
+                        };
+                        match restored {
                             Ok(()) => {
                                 sender
                                     .send_control(
@@ -1775,11 +1976,35 @@ async fn active_loop(
                             }
                         }
                     }
+                    ControlMessage::GetClipboardSequence { lease_epoch }
+                        if lease_epoch == epoch.0 =>
+                    {
+                        let sequence = config
+                            .clipboard
+                            .as_ref()
+                            .map(|clipboard| clipboard.sequence())
+                            .unwrap_or(0);
+                        sender
+                            .send_control(
+                                control.request_id,
+                                ControlMessage::ClipboardSequence {
+                                    lease_epoch: epoch.0,
+                                    sequence,
+                                },
+                            )
+                            .await?;
+                    }
                     ControlMessage::GetClipboard { lease_epoch } if lease_epoch == epoch.0 => {
                         let (sequence, text) = if let Some(clipboard) = &config.clipboard {
-                            match clipboard.read_text() {
-                                Ok(text) => (clipboard.sequence(), text),
-                                Err(message) => {
+                            let clipboard = Arc::clone(clipboard);
+                            match tokio::task::spawn_blocking(move || {
+                                let text = clipboard.read_text();
+                                (clipboard.sequence(), text)
+                            })
+                            .await
+                            {
+                                Ok((sequence, Ok(text))) => (sequence, text),
+                                Ok((_, Err(message))) => {
                                     sender
                                         .send_error(
                                             control.request_id,
@@ -1789,11 +2014,25 @@ async fn active_loop(
                                         .await?;
                                     continue;
                                 }
+                                Err(error) => {
+                                    sender
+                                        .send_error(
+                                            control.request_id,
+                                            "clipboard_read_failed",
+                                            &error.to_string(),
+                                        )
+                                        .await?;
+                                    continue;
+                                }
                             }
                         } else {
                             (0, None)
                         };
-                        sender
+                        // An oversize clipboard must never terminate the
+                        // control connection: encode/frame-length failures
+                        // happen before any byte is written, so report a
+                        // business error and keep serving this session.
+                        match sender
                             .send_control(
                                 control.request_id,
                                 ControlMessage::ClipboardText {
@@ -1802,7 +2041,27 @@ async fn active_loop(
                                     text,
                                 },
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(error)
+                                if matches!(
+                                    error,
+                                    TransportError::Io(_) | TransportError::ConnectionClosed
+                                ) =>
+                            {
+                                return Err(error);
+                            }
+                            Err(_) => {
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "clipboard_too_large",
+                                        "clipboard text exceeds the control frame limit",
+                                    )
+                                    .await?;
+                            }
+                        }
                     }
                     ControlMessage::SetClipboard { lease_epoch, text }
                         if lease_epoch == epoch.0 =>
@@ -1817,19 +2076,25 @@ async fn active_loop(
                                 .await?;
                             continue;
                         };
-                        match clipboard.write_text(&text) {
-                            Ok(()) => {
+                        let clipboard = Arc::clone(clipboard);
+                        let write_result = tokio::task::spawn_blocking(move || {
+                            let result = clipboard.write_text(&text);
+                            (result, clipboard.sequence())
+                        })
+                        .await;
+                        match write_result {
+                            Ok((Ok(()), sequence)) => {
                                 sender
                                     .send_control(
                                         control.request_id,
                                         ControlMessage::ClipboardApplied {
                                             lease_epoch: epoch.0,
-                                            sequence: clipboard.sequence(),
+                                            sequence,
                                         },
                                     )
                                     .await?;
                             }
-                            Err(message) => {
+                            Ok((Err(message), _)) => {
                                 sender
                                     .send_error(
                                         control.request_id,
@@ -1838,9 +2103,22 @@ async fn active_loop(
                                     )
                                     .await?;
                             }
+                            Err(error) => {
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "clipboard_write_failed",
+                                        &error.to_string(),
+                                    )
+                                    .await?;
+                            }
                         }
                     }
                     ControlMessage::SyncBarrier { lease_epoch } if lease_epoch == epoch.0 => {
+                        // Preserve barrier semantics: everything the Host
+                        // sent over UDP before this barrier on the (already
+                        // received) control stream has been applied.
+                        runtime.wait_input_drained().await;
                         sender
                             .send_control(
                                 control.request_id,
@@ -1868,13 +2146,14 @@ async fn active_loop(
                     continue;
                 }
                 if matches!(event, InputEvent::ReleaseAll) {
+                    release_generation = release_generation.wrapping_add(1);
                     if config.sink.release_all().is_ok() {
                         sender
                             .send_control(
                                 0,
                                 ControlMessage::InputSafe {
                                     lease_epoch: epoch.0,
-                                    generation: 0,
+                                    generation: release_generation,
                                 },
                             )
                             .await?;
@@ -1951,6 +2230,30 @@ fn new_udp_token() -> u32 {
     }
 }
 
+/// Constant-time byte equality for the Agent password, so the comparison
+/// does not leak the matching prefix length through timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Progressive delay applied after repeated authentication failures from
+/// one source: no delay for the first two, then 250 ms doubling to a 4 s
+/// ceiling.
+fn auth_failure_delay(failures: u32) -> Duration {
+    if failures < 3 {
+        return Duration::ZERO;
+    }
+    let shift = (failures - 3).min(4);
+    Duration::from_millis(250 << shift)
+}
+
 #[cfg(test)]
 mod absolute_sequence_tests {
     use super::AbsoluteSequenceGate;
@@ -2016,5 +2319,72 @@ mod rate_adaptor_tests {
         assert_eq!(adapt.tick(targets(3_000)), Some(targets(2_400)));
         assert_eq!(adapt.tick(targets(6_000)), Some(targets(6_000)));
         assert_eq!(adapt.current.kbps, 6_000);
+    }
+}
+
+#[cfg(test)]
+mod lease_cleanup_tests {
+    use super::*;
+    use hive_sinks::{RecordingSink, SinkKind};
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_secrets() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"secrets"));
+        assert!(!constant_time_eq(b"", b"x"));
+    }
+
+    #[test]
+    fn auth_failure_delay_grows_and_caps() {
+        assert_eq!(auth_failure_delay(0), Duration::ZERO);
+        assert_eq!(auth_failure_delay(2), Duration::ZERO);
+        assert_eq!(auth_failure_delay(3), Duration::from_millis(250));
+        assert_eq!(auth_failure_delay(4), Duration::from_millis(500));
+        assert_eq!(auth_failure_delay(7), Duration::from_millis(4_000));
+        assert_eq!(auth_failure_delay(1_000), Duration::from_millis(4_000));
+    }
+
+    #[test]
+    fn cleanup_active_frees_lease_peer_and_role_guard() {
+        let runtime = AgentRuntime::new();
+        let host_id = HostId(Uuid::from_u128(77));
+        let now = now_ms();
+        let epoch = match runtime
+            .coordinator
+            .lock()
+            .unwrap()
+            .request_claim(host_id, "host", false, now)
+            .unwrap()
+        {
+            ClaimDecision::Ready { epoch, .. } => epoch,
+            other => panic!("expected a ready claim, got {other:?}"),
+        };
+        runtime
+            .coordinator
+            .lock()
+            .unwrap()
+            .confirm_claim(epoch, now)
+            .unwrap();
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
+        runtime.register_active(host_id, epoch, peer_tx, 42, "127.0.0.1".parse().unwrap());
+        runtime.install_role_guard(epoch, Box::new(()));
+
+        let sink: Arc<dyn InputSink> = Arc::new(RecordingSink::new(SinkKind::Software));
+        assert!(runtime.cleanup_active(host_id, epoch, &sink));
+        assert!(runtime.active.lock().unwrap().is_none());
+        assert!(runtime.coordinator.lock().unwrap().active().is_none());
+        assert!(!runtime.has_role_guard());
+
+        // A fresh claim must succeed immediately instead of seeing the
+        // leaked lease as Occupied (the LeaseGranted-send-failure bug).
+        let next = runtime
+            .coordinator
+            .lock()
+            .unwrap()
+            .request_claim(host_id, "host", false, now_ms())
+            .unwrap();
+        assert!(matches!(next, ClaimDecision::Ready { .. }));
     }
 }

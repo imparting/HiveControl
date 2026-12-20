@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -440,7 +440,13 @@ pub struct CaptureMetadata {
 enum CaptureCommand {
     SetProfile {
         profile: VideoProfile,
+        generation: u64,
         reply: mpsc::SyncSender<Result<Option<u32>, String>>,
+    },
+    /// The requester timed out waiting for this generation; discard its
+    /// pending build instead of installing it after the fact.
+    CancelProfile {
+        generation: u64,
     },
     SetRate {
         fps: u32,
@@ -450,9 +456,43 @@ enum CaptureCommand {
 
 struct PendingProfile {
     profile: VideoProfile,
+    generation: u64,
     negotiated: NegotiatedVideo,
     build: ProfileBuild,
     reply: mpsc::SyncSender<Result<Option<u32>, String>>,
+}
+
+/// Generation gate for profile rebuilds. A build may only be installed
+/// while its generation is still current; a requester timeout cancels the
+/// generation, after which the finished build is discarded instead of
+/// silently changing the stream size behind the Host's back.
+#[derive(Default)]
+struct PendingGate {
+    current: u64,
+}
+
+impl PendingGate {
+    fn begin(&mut self, generation: u64) {
+        self.current = generation;
+    }
+
+    fn cancel(&mut self, generation: u64) -> bool {
+        if generation != 0 && self.current == generation {
+            self.current = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn complete(&mut self, generation: u64) -> bool {
+        if generation != 0 && self.current == generation {
+            self.current = 0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub struct CaptureThread {
@@ -508,6 +548,7 @@ impl CaptureThread {
                 'capture: loop {
                     let mut restart = false;
                     let mut pending_profile: Option<PendingProfile> = None;
+                    let mut profile_gate = PendingGate::default();
                     while !thread_stop.load(Ordering::Relaxed) {
                         // A size change is built on a helper thread while the old
                         // encoder keeps producing frames. Poll the builder between
@@ -517,14 +558,20 @@ impl CaptureThread {
                                 let pending = pending_profile.take().unwrap();
                                 match result {
                                     Ok(encoder) => {
-                                        let first_frame_id = session.install_profile_encoder(
-                                            pending.profile,
-                                            pending.negotiated,
-                                            encoder,
-                                        );
-                                        active_profile = pending.profile;
-                                        *thread_error.lock().unwrap() = None;
-                                        let _ = pending.reply.send(Ok(first_frame_id));
+                                        // Install only if this generation was
+                                        // not cancelled by a requester timeout;
+                                        // a cancelled build is dropped with
+                                        // `pending` at the end of this arm.
+                                        if profile_gate.complete(pending.generation) {
+                                            let first_frame_id = session.install_profile_encoder(
+                                                pending.profile,
+                                                pending.negotiated,
+                                                encoder,
+                                            );
+                                            active_profile = pending.profile;
+                                            *thread_error.lock().unwrap() = None;
+                                            let _ = pending.reply.send(Ok(first_frame_id));
+                                        }
                                     }
                                     Err(message) => {
                                         *thread_error.lock().unwrap() = Some(message.clone());
@@ -538,7 +585,16 @@ impl CaptureThread {
                         }
                         loop {
                             match receiver.try_recv() {
-                                Ok(CaptureCommand::SetProfile { profile, reply }) => {
+                                Ok(CaptureCommand::CancelProfile { generation }) => {
+                                    if profile_gate.cancel(generation) {
+                                        pending_profile.take();
+                                    }
+                                }
+                                Ok(CaptureCommand::SetProfile {
+                                    profile,
+                                    generation,
+                                    reply,
+                                }) => {
                                     if pending_profile.is_some() {
                                         let _ = reply.send(Err(
                                             "another video profile change is still in progress"
@@ -554,8 +610,10 @@ impl CaptureThread {
                                         }
                                         Ok(ProfileSwitch::Rebuild(build)) => {
                                             let negotiated = build.negotiated();
+                                            profile_gate.begin(generation);
                                             pending_profile = Some(PendingProfile {
                                                 profile,
+                                                generation,
                                                 negotiated,
                                                 build,
                                                 reply,
@@ -691,13 +749,26 @@ fn request_profile(
     commands: &Sender<CaptureCommand>,
     profile: VideoProfile,
 ) -> Result<Option<u32>, String> {
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     let (reply, receiver) = mpsc::sync_channel(1);
     commands
-        .send(CaptureCommand::SetProfile { profile, reply })
+        .send(CaptureCommand::SetProfile {
+            profile,
+            generation,
+            reply,
+        })
         .map_err(|_| "capture thread stopped".to_owned())?;
-    receiver
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "capture thread did not confirm the profile change".to_owned())?
+    match receiver.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(_) => {
+            // The builder may finish later; cancelling the generation
+            // guarantees its result is discarded instead of installed
+            // after the Host has already been told the switch failed.
+            let _ = commands.send(CaptureCommand::CancelProfile { generation });
+            Err("capture thread did not confirm the profile change".to_owned())
+        }
+    }
 }
 
 impl Drop for CaptureThread {
@@ -915,4 +986,28 @@ pub fn probe(display_id: u32, profile: &VideoProfile) -> Result<MediaProbe> {
         keyframe: encoded.key,
         decoded,
     })
+}
+
+#[cfg(test)]
+mod pending_gate_tests {
+    use super::PendingGate;
+
+    #[test]
+    fn cancelled_generations_cannot_install() {
+        let mut gate = PendingGate::default();
+        gate.begin(7);
+        assert!(gate.cancel(7));
+        assert!(!gate.complete(7), "a timed-out build must be discarded");
+        assert!(!gate.cancel(7), "double cancel is a no-op");
+    }
+
+    #[test]
+    fn current_generation_installs_exactly_once() {
+        let mut gate = PendingGate::default();
+        gate.begin(3);
+        assert!(!gate.cancel(4), "foreign generation cannot cancel");
+        assert!(gate.complete(3));
+        assert!(!gate.complete(3), "completion is one-shot");
+        assert!(!gate.complete(0));
+    }
 }

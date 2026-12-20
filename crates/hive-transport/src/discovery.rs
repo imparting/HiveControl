@@ -9,6 +9,7 @@ use hive_protocol::discovery::{
 use hive_protocol::sink::SinkStatus;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredAgent {
@@ -124,9 +125,27 @@ fn local_nets() -> Vec<LocalNet> {
     Vec::new()
 }
 
+fn insert_reply(
+    found: &mut BTreeMap<Uuid, (SocketAddr, DiscoveryReply)>,
+    source: SocketAddr,
+    reply: DiscoveryReply,
+) {
+    // Key by the stable agent id, never by (port, name): two machines can
+    // share a name and the default port, and keying on those silently
+    // merged them into one device. A machine with several NICs answers
+    // once per interface; keep one row per agent, preferring a real LAN
+    // source over a loopback duplicate.
+    let replace = found
+        .get(&reply.agent_id)
+        .is_none_or(|(old, _)| old.ip().is_loopback() && !source.ip().is_loopback());
+    if replace {
+        found.insert(reply.agent_id, (source, reply));
+    }
+}
+
 fn drain_replies(
     channels: &[(UdpSocket, Vec<SocketAddr>)],
-    found: &mut BTreeMap<(u16, String), (SocketAddr, DiscoveryReply)>,
+    found: &mut BTreeMap<Uuid, (SocketAddr, DiscoveryReply)>,
     buffer: &mut [u8; 2048],
 ) {
     for (socket, _) in channels {
@@ -134,16 +153,7 @@ fn drain_replies(
             match socket.try_recv_from(buffer) {
                 Ok((length, source)) => {
                     if let Ok(reply) = decode_reply(&buffer[..length]) {
-                        // A machine with several active NICs answers once per
-                        // interface. Keep one row per device, preferring a real
-                        // LAN source over a loopback duplicate.
-                        let key = (reply.tcp_port, reply.name.clone());
-                        let replace = found.get(&key).is_none_or(|(old, _)| {
-                            old.ip().is_loopback() && !source.ip().is_loopback()
-                        });
-                        if replace {
-                            found.insert(key, (source, reply));
-                        }
+                        insert_reply(found, source, reply);
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -206,7 +216,7 @@ pub async fn discover_once(
     let retry_step = timeout / 3;
     let mut retries = 0u32;
     let mut buffer = [0u8; 2048];
-    let mut found = BTreeMap::<(u16, String), (SocketAddr, DiscoveryReply)>::new();
+    let mut found = BTreeMap::<Uuid, (SocketAddr, DiscoveryReply)>::new();
 
     // Send immediately, then retry twice (half/third splits) so a lost Wi-Fi
     // broadcast does not make a whole scan come up empty.
@@ -225,4 +235,57 @@ pub async fn discover_once(
         .into_iter()
         .map(|(_, (address, reply))| DiscoveredAgent { address, reply })
         .collect())
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+    use hive_protocol::discovery::DISCOVERY_VERSION;
+
+    fn reply(agent_id: Uuid, name: &str) -> DiscoveryReply {
+        DiscoveryReply {
+            version: DISCOVERY_VERSION,
+            agent_id,
+            tcp_port: 47810,
+            media_port: 47811,
+            name: name.to_owned(),
+            displays: Vec::new(),
+            agent_enabled: true,
+            sink_status: None,
+        }
+    }
+
+    fn addr(ip: &str) -> SocketAddr {
+        format!("{ip}:47812").parse().unwrap()
+    }
+
+    #[test]
+    fn same_name_and_port_agents_are_not_merged() {
+        let mut found = BTreeMap::new();
+        insert_reply(
+            &mut found,
+            addr("192.168.1.20"),
+            reply(Uuid::from_u128(1), "PC"),
+        );
+        insert_reply(
+            &mut found,
+            addr("192.168.1.21"),
+            reply(Uuid::from_u128(2), "PC"),
+        );
+        assert_eq!(
+            found.len(),
+            2,
+            "distinct agents sharing a name must both appear"
+        );
+    }
+
+    #[test]
+    fn multi_interface_replies_for_one_agent_keep_the_lan_source() {
+        let mut found = BTreeMap::new();
+        let id = Uuid::from_u128(9);
+        insert_reply(&mut found, addr("127.0.0.1"), reply(id, "PC"));
+        insert_reply(&mut found, addr("192.168.1.20"), reply(id, "PC"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&id].0, addr("192.168.1.20"));
+    }
 }

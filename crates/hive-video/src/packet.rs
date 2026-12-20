@@ -152,6 +152,29 @@ pub fn decode_video_datagram(datagram: &Datagram) -> Result<VideoPacket, VideoEr
     Ok(packet)
 }
 
+/// Maximum NACK indices per datagram. Each index is two bytes, so this
+/// keeps every NACK datagram near 520 bytes on the wire: a heavily lost
+/// keyframe can need tens of thousands of indices, which must be split
+/// across datagrams instead of exceeding the receiver's buffer.
+pub const MAX_NACK_INDICES_PER_DATAGRAM: usize = 256;
+
+pub fn encode_nack_datagrams(token: u32, nack: &Nack) -> Result<Vec<Vec<u8>>, VideoError> {
+    if nack.indices.is_empty() {
+        return Ok(vec![encode_nack_datagram(token, nack)?]);
+    }
+    let mut datagrams = Vec::new();
+    for chunk in nack.indices.chunks(MAX_NACK_INDICES_PER_DATAGRAM) {
+        datagrams.push(encode_nack_datagram(
+            token,
+            &Nack {
+                frame_id: nack.frame_id,
+                indices: chunk.to_vec(),
+            },
+        )?);
+    }
+    Ok(datagrams)
+}
+
 pub fn encode_nack_datagram(token: u32, nack: &Nack) -> Result<Vec<u8>, VideoError> {
     if token == 0 {
         return Err(VideoError::InvalidToken);

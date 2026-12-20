@@ -53,6 +53,20 @@ impl ManagedSink {
         }
     }
 
+    /// Pushes a new display geometry into both child sinks so normalized
+    /// coordinates keep mapping to the same physical pixels after a
+    /// resolution change (the previously inactive sink included: it may
+    /// become active later).
+    pub fn set_display_geometry(&self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        let state = self.state.lock().unwrap();
+        state
+            .software
+            .set_display_geometry(origin_x, origin_y, width, height);
+        if let Some(hardware) = &state.hardware {
+            hardware.set_display_geometry(origin_x, origin_y, width, height);
+        }
+    }
+
     fn snapshot(state: &ManagedState) -> SinkStatus {
         SinkStatus {
             desired: state.desired,

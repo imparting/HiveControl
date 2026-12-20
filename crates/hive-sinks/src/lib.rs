@@ -40,6 +40,9 @@ pub trait InputSink: Send + Sync {
     fn kind(&self) -> SinkKind;
     fn apply(&self, event: &InputEvent) -> Result<ApplyOutcome, SinkError>;
     fn release_all(&self) -> Result<(), SinkError>;
+    /// The display mode changed; remap normalized input coordinates to the
+    /// new geometry. Default no-op for sinks without absolute mapping.
+    fn set_display_geometry(&self, _origin_x: i32, _origin_y: i32, _width: u32, _height: u32) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

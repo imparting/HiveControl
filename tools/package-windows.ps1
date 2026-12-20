@@ -8,7 +8,7 @@ $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 Push-Location $root
 try {
     if (-not $SkipBuild) {
-        cargo build --release -p hivecontrol
+        cargo build --release --locked --target x86_64-pc-windows-msvc -p hivecontrol
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
     }
 
@@ -21,7 +21,7 @@ try {
 
     $dist = Join-Path $root 'dist'
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
-    Copy-Item 'target\release\hivecontrol.exe' $dist -Force
+    Copy-Item 'target\x86_64-pc-windows-msvc\release\hivecontrol.exe' $dist -Force
     Copy-Item 'third_party\km04\gbild64.dll' $dist -Force
     Copy-Item 'THIRD_PARTY_NOTICES.md' $dist -Force
 

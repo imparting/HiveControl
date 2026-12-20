@@ -56,14 +56,37 @@ pub fn validate_config(config: &AgentConfigFile) -> Result<()> {
     if config.name.len() > 200 {
         anyhow::bail!("Agent display name must not exceed 200 bytes");
     }
-    // An empty password is valid and means the Agent accepts passwordless
-    // authenticated-in-name-only sessions from the trusted LAN.
+    // An empty password is valid only for loopback-only listeners. The
+    // Agent listens on all interfaces by default and the protocol has no
+    // encryption, so an enabled all-interfaces Agent must require a
+    // password; loopback Agents serve the local user only.
+    if config.enabled && config.password.is_empty() && !listen_is_loopback(&config.listen) {
+        anyhow::bail!("Agent password must not be empty unless listening on loopback only");
+    }
     Ok(())
 }
+
+fn listen_is_loopback(listen: &str) -> bool {
+    let value = listen.trim();
+    if let Ok(addr) = value.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let host = value
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(value)
+        .trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn read_config_from(path: &Path) -> Result<AgentConfigFile> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let mut config: AgentConfigFile =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    config.password = crate::dpapi::decode_secret(&config.password);
     if config.name.trim().is_empty() {
         config.name = default_machine_name();
     }
@@ -79,7 +102,11 @@ pub fn write_config_to(path: &Path, config: &AgentConfigFile) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    let bytes = serde_json::to_vec_pretty(config).context("serialize Agent configuration")?;
+    let stored = AgentConfigFile {
+        password: crate::dpapi::encode_secret(&config.password, true),
+        ..config.clone()
+    };
+    let bytes = serde_json::to_vec_pretty(&stored).context("serialize Agent configuration")?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -101,8 +128,10 @@ pub fn write_config_to(path: &Path, config: &AgentConfigFile) -> Result<()> {
     Ok(())
 }
 
+/// Atomically replaces `destination` with the already-written `source`;
+/// an existing destination is overwritten in place, never deleted first.
 #[cfg(windows)]
-fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
@@ -129,6 +158,6 @@ fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::rename(source, destination)
 }

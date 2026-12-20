@@ -7,7 +7,9 @@ use anyhow::Context;
 use hive_console::backend::ConnectRequest;
 use hive_media::encoder::Output;
 use hive_media::session::CaptureThread;
-use hive_protocol::discovery::{AdvertisedDisplay, DiscoveryReply, DISCOVERY_VERSION};
+use hive_protocol::discovery::{
+    AdvertisedDisplay, DiscoveryReply, DEFAULT_DISCOVERY_PORT, DISCOVERY_VERSION,
+};
 use hive_protocol::video::{DisplayMode, VideoProfile};
 use hive_service::config::{read_config_from, write_config};
 use hive_sinks::km04::{windows::WindowsKm04Backend, DisplayGeometry, Km04Sink};
@@ -196,6 +198,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 listen,
                 password,
                 hive_service::config::default_machine_name(),
+                None,
             ))?;
         }
         CliCommand::Service => hive_service::windows_service::run_service()?,
@@ -209,14 +212,19 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             let _ = std::fs::remove_file(&path);
             result?;
         }
-        CliCommand::SessionWorker { config } => {
+        CliCommand::SessionWorker { config, stop_file } => {
             let path = std::path::PathBuf::from(config);
             let config = read_config_from(&path)
                 .with_context(|| format!("read Agent worker config {}", path.display()))?;
             if !config.enabled {
                 anyhow::bail!("Agent worker configuration is disabled");
             }
-            runtime()?.block_on(run_agent(config.listen, config.password, config.name))?;
+            runtime()?.block_on(run_agent(
+                config.listen,
+                config.password,
+                config.name,
+                stop_file.map(std::path::PathBuf::from),
+            ))?;
         }
         CliCommand::Help => print_help(),
     }
@@ -345,7 +353,27 @@ fn ensure_agent_dpi_awareness() {
 #[cfg(not(windows))]
 fn ensure_agent_dpi_awareness() {}
 
-async fn run_agent(listen: String, password: String, name: String) -> anyhow::Result<()> {
+/// Discovery ports the Agent answers on: the conventional
+/// `tcp_port + 2` slot plus the well-known default port (when different),
+/// so Hosts that broadcast to DEFAULT_DISCOVERY_PORT find Agents whose
+/// operator chose a custom TCP listen port.
+fn discovery_ports(tcp_port: u16) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Some(primary) = tcp_port.checked_add(2) {
+        ports.push(primary);
+    }
+    if !ports.contains(&DEFAULT_DISCOVERY_PORT) {
+        ports.push(DEFAULT_DISCOVERY_PORT);
+    }
+    ports
+}
+
+async fn run_agent(
+    listen: String,
+    password: String,
+    name: String,
+    stop_file: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
     // Cursor feedback and display geometry must share physical pixel coordinates
     // regardless of the Windows display scaling (DPI) configured on the Agent.
     ensure_agent_dpi_awareness();
@@ -476,13 +504,30 @@ async fn run_agent(listen: String, password: String, name: String) -> anyhow::Re
             "未检测到设备"
         }
     );
+    let announcement_extra = announcement.clone();
+    let discovery_sink_control_extra = Arc::clone(&discovery_sink_control);
     let discovery_task = tokio::spawn(serve_discovery_with_status(
         discovery,
         announcement,
         move || discovery_sink_control.status(),
     ));
+    let mut extra_discovery_tasks = Vec::new();
+    for port in discovery_ports(tcp.port()) {
+        if port == discovery_port {
+            continue;
+        }
+        if let Ok(extra_socket) = UdpSocket::bind((tcp.ip(), port)).await {
+            let status_control = Arc::clone(&discovery_sink_control_extra);
+            extra_discovery_tasks.push(tokio::spawn(serve_discovery_with_status(
+                extra_socket,
+                announcement_extra.clone(),
+                move || status_control.status(),
+            )));
+        }
+    }
     println!("Agent listening on {tcp} (UDP {media_port}, discovery {discovery_port})");
-    let result = serve_agent_with_udp(
+    let release_sink = Arc::clone(&sink);
+    let serve_future = serve_agent_with_udp(
         listener,
         Arc::new(media),
         AgentConfig {
@@ -492,6 +537,7 @@ async fn run_agent(listen: String, password: String, name: String) -> anyhow::Re
             sink_control: Some(sink_control),
             display_control: Some(Arc::new(WindowsDisplayControl {
                 display: display.clone(),
+                sinks: Arc::clone(&managed),
             })),
             display_rollback_ms: 10_000,
             clipboard: Some(Arc::new(WindowsClipboardBridge)),
@@ -500,9 +546,39 @@ async fn run_agent(listen: String, password: String, name: String) -> anyhow::Re
             machine_role: Some(Arc::new(hive_service::role::WindowsMachineRoleLock::new())),
             logger: Some(Arc::new(FileAgentLogger)),
         },
-    )
-    .await;
+    );
+    tokio::pin!(serve_future);
+    let result = if let Some(stop_path) = stop_file {
+        // Graceful stop requested by the supervisor / portable launcher:
+        // the stop file appearing means "release input and exit"; the
+        // launcher escalates to a hard kill only after a grace period.
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let watcher = tokio::spawn(async move {
+            loop {
+                if stop_path.exists() {
+                    let _ = stop_tx.send(());
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        });
+        let outcome = tokio::select! {
+            biased;
+            _ = &mut stop_rx => {
+                let _ = release_sink.release_all();
+                Ok(())
+            }
+            result = &mut serve_future => result,
+        };
+        watcher.abort();
+        outcome
+    } else {
+        serve_future.await
+    };
     discovery_task.abort();
+    for task in extra_discovery_tasks {
+        task.abort();
+    }
     drop(capture);
     let _ = hive_service::logging::append_event(
         hive_service::logging::AGENT_LOG_FILE,
@@ -518,6 +594,7 @@ async fn run_agent(listen: String, password: String, name: String) -> anyhow::Re
 }
 struct WindowsDisplayControl {
     display: hive_media::Display,
+    sinks: Arc<ManagedSink>,
 }
 
 impl DisplayControl for WindowsDisplayControl {
@@ -537,13 +614,26 @@ impl DisplayControl for WindowsDisplayControl {
             .map_err(|error| format!("{error:#}"))?;
         let current = hive_media::resolution::apply_mode(&self.display, *target)
             .map_err(|error| format!("{error:#}"))?;
+        self.sinks.set_display_geometry(
+            self.display.rect.left,
+            self.display.rect.top,
+            u32::from(current.width),
+            u32::from(current.height),
+        );
         Ok((previous, current))
     }
 
     fn restore(&self, previous: &DisplayMode) -> Result<(), String> {
         hive_media::resolution::apply_mode(&self.display, *previous)
             .map(|_| ())
-            .map_err(|error| format!("{error:#}"))
+            .map_err(|error| format!("{error:#}"))?;
+        self.sinks.set_display_geometry(
+            self.display.rect.left,
+            self.display.rect.top,
+            u32::from(previous.width),
+            u32::from(previous.height),
+        );
+        Ok(())
     }
 }
 
@@ -834,5 +924,18 @@ mod tests {
         );
 
         std::fs::remove_dir_all(directory).expect("remove temporary test directory");
+    }
+}
+
+#[cfg(test)]
+mod discovery_port_tests {
+    use super::discovery_ports;
+    use hive_protocol::discovery::DEFAULT_DISCOVERY_PORT;
+
+    #[test]
+    fn custom_tcp_ports_still_answer_on_the_default_discovery_port() {
+        assert_eq!(discovery_ports(47810), vec![47812]);
+        assert_eq!(discovery_ports(5000), vec![5002, DEFAULT_DISCOVERY_PORT]);
+        assert!(!discovery_ports(u16::MAX).contains(&u16::MAX));
     }
 }

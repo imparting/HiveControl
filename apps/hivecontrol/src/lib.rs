@@ -92,7 +92,7 @@ pub async fn run_self_test() -> anyhow::Result<()> {
         }
     }
     let frame = received.context("receive fragmented video frame over UDP")?;
-    if frame.data != video_bytes {
+    if &*frame.data != video_bytes.as_slice() {
         bail!("Agent reassembled video bytes do not match the encoded frame");
     }
     let snapshot = sink.snapshot();

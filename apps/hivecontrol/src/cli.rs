@@ -17,6 +17,7 @@ pub enum CliCommand {
     Service,
     SessionWorker {
         config: String,
+        stop_file: Option<String>,
     },
     ApplyAgentConfig {
         request: String,
@@ -65,21 +66,27 @@ pub fn parse_args(args: &[String]) -> Result<CliCommand, CliError> {
 
 fn parse_session_worker(args: &[String]) -> Result<CliCommand, CliError> {
     let mut config = None;
+    let mut stop_file = None;
     let mut index = 0;
     while index < args.len() {
         let option = &args[index];
-        if option != "--config" {
+        if option != "--config" && option != "--stop-file" {
             return Err(CliError::UnknownOption(option.clone()));
         }
         let value = args
             .get(index + 1)
             .ok_or_else(|| CliError::MissingValue(option.clone()))?
             .clone();
-        config = Some(value);
+        if option == "--config" {
+            config = Some(value);
+        } else {
+            stop_file = Some(value);
+        }
         index += 2;
     }
     Ok(CliCommand::SessionWorker {
         config: config.ok_or(CliError::MissingOption("--config"))?,
+        stop_file,
     })
 }
 fn parse_apply_agent_config(args: &[String]) -> Result<CliCommand, CliError> {

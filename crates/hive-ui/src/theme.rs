@@ -82,12 +82,5 @@ pub fn save_dark_preference(dark: bool) {
     let Ok(bytes) = serde_json::to_vec_pretty(&UiSettings { dark: Some(dark) }) else {
         return;
     };
-    let temporary = path.with_extension("json.tmp");
-    if std::fs::write(&temporary, &bytes).is_err() {
-        return;
-    }
-    if std::fs::rename(&temporary, &path).is_err() {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::rename(&temporary, &path);
-    }
+    let _ = crate::connections::atomic_write(&path, &bytes);
 }

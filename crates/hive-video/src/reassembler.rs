@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::packet::{Nack, VideoPacket, MAX_FRAME_BYTES};
 use crate::{VideoError, MAX_VIDEO_PAYLOAD, SMALL_VIDEO_PAYLOAD};
@@ -9,13 +10,23 @@ const HEARTBEAT_NACK_DEDUPE_MS: u64 = 4;
 const PREDICTION_STALL_MS: u64 = 120;
 const KEYFRAME_STALL_MS: u64 = 150;
 const MAX_FRAME_AGE_MS: u64 = 400;
+/// Resource ceilings for buffered (incomplete or undelivered) frames. A
+/// sender that claims many distinct frame ids could otherwise force a
+/// `count * unit` allocation per id until the stall logic reaps the head
+/// frame: a handful of tiny packets could pin gigabytes. Legitimate
+/// streams hold only a few incomplete frames at 60 fps.
+const MAX_BUFFERED_FRAMES: usize = 32;
+const MAX_BUFFERED_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledFrame {
     pub id: u32,
     pub key: bool,
     pub capture_us: u64,
-    pub data: Vec<u8>,
+    /// Shared ownership: the console fan-out clones frames into every
+    /// mirror slot, and with `Arc` those clones are reference bumps
+    /// instead of full-frame copies.
+    pub data: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +71,7 @@ impl Assembly {
             id: 0,
             key: self.key,
             capture_us: self.capture_us,
-            data: self.data,
+            data: self.data.into(),
         }
     }
 }
@@ -94,11 +105,23 @@ impl Reassembler {
             MAX_VIDEO_PAYLOAD
         };
         let id = packet.frame_id;
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.frames.entry(id) {
+        if !self.frames.contains_key(&id) {
             let total = usize::from(packet.count) * unit;
             if total > MAX_FRAME_BYTES {
                 return Err(VideoError::FrameTooLarge);
             }
+            let buffered_bytes: usize = self.frames.values().map(|a| a.data.len()).sum();
+            if self.frames.len() >= MAX_BUFFERED_FRAMES
+                || buffered_bytes.saturating_add(total) > MAX_BUFFERED_BYTES
+            {
+                // Over budget: drop this frame's fragments. The poll
+                // stall logic abandons the head frame and requests a
+                // fresh keyframe, which resynchronizes the stream.
+                return Ok(Vec::new());
+            }
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.frames.entry(id) {
+            let total = usize::from(packet.count) * unit;
             entry.insert(Assembly {
                 count: packet.count,
                 unit,
@@ -150,6 +173,33 @@ impl Reassembler {
     }
 
     pub fn poll(&mut self, now_ms: u64) -> Result<Vec<ReassemblyEvent>, VideoError> {
+        // No head established (or the head assembly is gone): expire
+        // aged-out assemblies anyway. Without this, a buffer filled with
+        // bogus frame ids would never drain: every later keyframe would
+        // be rejected by the cap and the stream would never recover.
+        let head_missing = self.next.is_none()
+            || self
+                .next
+                .is_some_and(|next| !self.frames.contains_key(&next));
+        if head_missing {
+            let before = self.frames.len();
+            self.frames.retain(|_, assembly| {
+                now_ms.saturating_sub(assembly.first_seen_ms) < MAX_FRAME_AGE_MS
+            });
+            if self.frames.len() < before {
+                self.next = None;
+                let mut events = vec![ReassemblyEvent::NeedKeyframe];
+                self.try_deliver(&mut events);
+                return Ok(events);
+            }
+            if self.next.is_some() {
+                self.next = None;
+                let mut events = Vec::new();
+                self.try_deliver(&mut events);
+                return Ok(events);
+            }
+            return Ok(Vec::new());
+        }
         let Some(next) = self.next else {
             return Ok(Vec::new());
         };
@@ -296,5 +346,41 @@ impl Reassembler {
 impl Default for Reassembler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packet::{VideoPacket, MAX_VIDEO_PAYLOAD};
+
+    fn first_fragment(frame_id: u32) -> VideoPacket {
+        VideoPacket {
+            frame_id,
+            index: 0,
+            count: 10,
+            capture_us: 0,
+            key: false,
+            small: false,
+            payload: vec![1u8; MAX_VIDEO_PAYLOAD],
+        }
+    }
+
+    #[test]
+    fn buffered_frames_are_capped_regardless_of_claimed_frame_ids() {
+        let mut reassembler = Reassembler::new();
+        for id in 0..64 {
+            reassembler.ingest(first_fragment(id), 0).unwrap();
+        }
+        assert_eq!(reassembler.frames.len(), MAX_BUFFERED_FRAMES);
+
+        // Frames beyond the cap were dropped, not queued; after the stall
+        // eviction clears the buffer a new frame is accepted again.
+        let events = reassembler.poll(1_000).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ReassemblyEvent::NeedKeyframe)));
+        reassembler.ingest(first_fragment(1_000), 1_000).unwrap();
+        assert_eq!(reassembler.frames.len(), 1);
     }
 }

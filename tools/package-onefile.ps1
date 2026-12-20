@@ -15,11 +15,11 @@ try {
     }
 
     if (-not $SkipBuild) {
-        cargo build --release --locked -p hivecontrol
+        cargo build --release --locked --target x86_64-pc-windows-msvc -p hivecontrol
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
     }
 
-    $source = Join-Path $root 'target\release\hivecontrol.exe'
+    $source = Join-Path $root 'target\x86_64-pc-windows-msvc\release\hivecontrol.exe'
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
         throw 'release executable not found; run without -SkipBuild first'
     }

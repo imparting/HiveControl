@@ -123,6 +123,15 @@ impl WindowsSoftwareSink {
     pub fn set_rect(&self, rect: RECT) {
         *self.inner.rect.lock().unwrap() = ScreenRect::from_rect(rect);
     }
+
+    pub fn set_display_geometry(&self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        self.set_rect(RECT {
+            left: origin_x,
+            top: origin_y,
+            right: origin_x.saturating_add(width as i32),
+            bottom: origin_y.saturating_add(height as i32),
+        });
+    }
 }
 
 fn run_motion_worker(inner: Arc<SoftwareSinkInner>) {
@@ -280,6 +289,10 @@ impl SoftwareSinkInner {
 }
 
 impl InputSink for WindowsSoftwareSink {
+    fn set_display_geometry(&self, origin_x: i32, origin_y: i32, width: u32, height: u32) {
+        WindowsSoftwareSink::set_display_geometry(self, origin_x, origin_y, width, height)
+    }
+
     fn kind(&self) -> SinkKind {
         SinkKind::Software
     }
@@ -494,6 +507,29 @@ mod tests {
             down: true,
             repeat: false,
         }));
+    }
+
+    #[test]
+    fn set_display_geometry_remaps_the_stream_rect() {
+        let sink = WindowsSoftwareSink::new(RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        });
+        sink.set_display_geometry(100, 50, 1280, 720);
+        let rect = *sink.inner.rect.lock().unwrap();
+        assert_eq!(
+            rect,
+            ScreenRect {
+                left: 100,
+                top: 50,
+                right: 1380,
+                bottom: 770,
+            }
+        );
+        // Center of the new rect, not the old 1920x1080 one.
+        assert_eq!(stream_point(rect, 0x8000, 0x4000), (740, 230));
     }
 
     #[test]
