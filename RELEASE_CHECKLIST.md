@@ -8,7 +8,10 @@ machines. A release is not ready while any P0 item is unchecked.
 
 - [ ] Working tree clean and release commit reviewed.
 - [ ] Workspace version in `Cargo.toml` bumped for the release.
-- [ ] Release tag created for the exact commit; do not use branch names as tags.
+- [ ] Annotated release tag created for the exact commit; do not use branch
+      names as tags:
+      `git tag -a vX.Y.Z -m "HiveControl vX.Y.Z"` and
+      `git push origin vX.Y.Z`.
 - [ ] Release notes list supported OS/architecture, known hardware limits and
       the trusted-LAN security boundary.
 
@@ -42,6 +45,23 @@ The optional signing hooks use these environment variables:
 Do not publish unsigned artifacts for a production release. Unsigned CI
 artifacts are verification builds only.
 
+### Signed release workflow
+
+The `Publish Signed Release` workflow is triggered by an annotated `v*` tag
+or manually via `workflow_dispatch`. Configure:
+
+- Repository secrets `HIVECONTROL_SIGN_CERT_BASE64` (base64-encoded PFX) and
+  `HIVECONTROL_SIGN_CERT_PASSWORD`.
+- A protected GitHub environment named `release` with required reviewers.
+- Optional repository variable `HIVECONTROL_TIMESTAMP_URL` for RFC 3161
+  timestamping.
+
+Tag-push releases create a draft GitHub Release by default. A manual dispatch
+can explicitly set `draft=false` after reviewer approval. The workflow verifies
+the annotated tag against the Cargo version, builds and signs both installer and
+onefile artifacts, verifies every signature, and uploads signed artifacts with
+their hashes and manifests.
+
 ## 3. Artifact verification
 
 - [ ] `dist` was generated from the tagged commit, and `release-manifest.json`
@@ -58,7 +78,8 @@ artifacts are verification builds only.
 ## 4. Administrator Windows VM matrix
 
 Complete on clean Windows 10 22H2 x64 and Windows 11 x64 VMs with a standard
-user account:
+user account. Run `tools\verify-installer-admin.ps1 -RequireSignature` from
+an elevated interactive PowerShell session and attach its output:
 
 - [ ] Fresh install as administrator; service is registered, starts, and runs
       with the expected recovery settings.

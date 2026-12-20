@@ -1,0 +1,193 @@
+name: Publish Signed Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing annotated release tag, for example v0.2.2
+        required: true
+        type: string
+      draft:
+        description: Keep the GitHub Release as a draft
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    environment: release
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate tag and Cargo version
+        shell: pwsh
+        run: |
+          $tag = if ('${{ inputs.tag }}') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $version = (cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'hivecontrol' |
+            Select-Object -First 1 -ExpandProperty version
+          $expectedTag = "v$version"
+          if ($tag -ne $expectedTag) {
+            throw "tag/version mismatch: tag=$tag cargo=$version expected=$expectedTag"
+          }
+          $objectType = (& git cat-file -t $tag).Trim()
+          if ($LASTEXITCODE -ne 0 -or $objectType -ne 'tag') {
+            throw "$tag must exist as an annotated tag (git cat-file type=$objectType)"
+          }
+          $tagCommit = (& git rev-parse "$tag^{commit}").Trim()
+          $headCommit = (& git rev-parse HEAD).Trim()
+          if ($tagCommit -ne $headCommit) {
+            throw "tag $tag points to $tagCommit but checkout is $headCommit"
+          }
+          $dirty = @(& git status --porcelain)
+          if ($dirty.Count -gt 0) {
+            throw "release checkout is dirty: $($dirty -join '; ')"
+          }
+          Write-Host "RELEASE_TAG=$tag"
+          Write-Host "RELEASE_VERSION=$version"
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --no-progress -y
+
+      - name: Configure Windows SDK tools
+        shell: pwsh
+        run: |
+          $binRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $versionDir = Get-ChildItem -LiteralPath $binRoot -Directory |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $versionDir) { throw 'Windows SDK tool directory was not found' }
+          $fxc = Join-Path $versionDir.FullName 'x64\fxc.exe'
+          $signtool = Join-Path $versionDir.FullName 'x64\signtool.exe'
+          if (-not (Test-Path -LiteralPath $fxc -PathType Leaf)) { throw "fxc.exe not found: $fxc" }
+          if (-not (Test-Path -LiteralPath $signtool -PathType Leaf)) { throw "signtool.exe not found: $signtool" }
+          "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "HIVECONTROL_SIGNTOOL=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Prepare Authenticode certificate
+        shell: pwsh
+        env:
+          SIGN_CERT_BASE64: ${{ secrets.HIVECONTROL_SIGN_CERT_BASE64 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.HIVECONTROL_SIGN_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGN_CERT_BASE64)) {
+            throw 'missing repository secret HIVECONTROL_SIGN_CERT_BASE64'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGN_CERT_PASSWORD)) {
+            throw 'missing repository secret HIVECONTROL_SIGN_CERT_PASSWORD'
+          }
+          $directory = Join-Path $env:RUNNER_TEMP 'hivecontrol-signing'
+          New-Item -ItemType Directory -Force -Path $directory | Out-Null
+          $pfx = Join-Path $directory 'release.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_CERT_BASE64))
+          "HIVECONTROL_SIGN_CERT=$pfx" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "HIVECONTROL_SIGN_PASSWORD=$env:SIGN_CERT_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Workspace tests
+        run: cargo test --workspace --no-fail-fast --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit dependencies
+        run: cargo audit
+
+      - name: Loopback self-test
+        run: cargo run --locked -q -p hivecontrol -- self-test
+
+      - name: Build and sign release artifacts
+        shell: pwsh
+        run: |
+          .\tools\package-windows.ps1 -Target x86_64-pc-windows-msvc -RequireSignature
+          .\tools\package-onefile.ps1 -Target x86_64-pc-windows-msvc -RequireSignature
+
+      - name: Verify signed manifest
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -Raw .\dist\release-manifest.json | ConvertFrom-Json
+          if ($manifest.version -ne $env:RELEASE_VERSION) { throw 'manifest version mismatch' }
+          if ($manifest.gitCommit -ne (git rev-parse HEAD).Trim()) { throw 'manifest commit mismatch' }
+          if ($manifest.gitDirty) { throw 'signed release manifest is dirty' }
+          Get-AuthenticodeSignature .\dist\hivecontrol.exe |
+            Select-Object Path, Status, @{n='Signer';e={$_.SignerCertificate.Subject}} |
+            Format-List
+          Get-AuthenticodeSignature .\dist\HiveControl-Windows-x64-Setup.exe |
+            Select-Object Path, Status, @{n='Signer';e={$_.SignerCertificate.Subject}} |
+            Format-List
+          if ((Get-AuthenticodeSignature .\dist\hivecontrol.exe).Status -ne 'Valid') { throw 'EXE signature is not valid' }
+          if ((Get-AuthenticodeSignature .\dist\HiveControl-Windows-x64-Setup.exe).Status -ne 'Valid') { throw 'installer signature is not valid' }
+
+      - name: Remove temporary signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'hivecontrol-signing\release.pfx'
+          if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          $directory = Split-Path -Parent $pfx
+          if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Force }
+
+      - name: Create or update draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $draftInput = '${{ inputs.draft }}'
+          $draft = $true
+          if ($draftInput -eq 'false') { $draft = $false }
+          $releaseExists = $false
+          & gh release view $tag --repo '${{ github.repository }}' *> $null
+          if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
+          $files = @(Get-ChildItem -LiteralPath .\dist -File | ForEach-Object FullName)
+          if (-not $releaseExists) {
+            $arguments = @('release', 'create', $tag) + $files + @('--repo', '${{ github.repository }}', '--title', "HiveControl $version", '--generate-notes')
+            if ($draft) { $arguments += '--draft' }
+            & gh @arguments
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          } else {
+            & gh release upload $tag @files --repo '${{ github.repository }}' --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          }
+          & gh release view $tag --repo '${{ github.repository }}' --json url,isDraft,assets
+
+      - name: Upload signed workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: HiveControl-${{ inputs.tag || github.ref_name }}-signed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

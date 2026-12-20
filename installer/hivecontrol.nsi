@@ -70,17 +70,6 @@ FunctionEnd
 Section "HiveControl" SecMain
     SetRegView 64
 
-    ; A running portable UI/worker locks the executable. Ask the user to exit
-    ; normally so held input is released instead of force-terminating it.
-    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq ${APP_EXE}" /NH /FO CSV'
-    Pop $0
-    Pop $1
-    ${StrStr} $2 $1 "${APP_EXE}"
-    ${If} $2 != ""
-        MessageBox MB_ICONSTOP|MB_OK "HiveControl is still running. Exit it from the tray before installing or upgrading."
-        Abort
-    ${EndIf}
-
     ; Stop an existing supervisor and wait for its session worker to release
     ; input before removing the service and replacing the executable.
     nsExec::ExecToStack 'sc.exe query ${SERVICE_NAME}'
@@ -111,6 +100,18 @@ Section "HiveControl" SecMain
         StrCpy $2 "Failed to remove the previous ${SERVICE_NAME} service"
         Call CheckCriticalCommand
         Sleep 500
+    ${EndIf}
+
+    ; Once the service and its worker are gone, any remaining process is a
+    ; portable UI/worker that locks the executable. Ask the user to exit it
+    ; normally so held input is released instead of force-terminating it.
+    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq ${APP_EXE}" /NH /FO CSV'
+    Pop $0
+    Pop $1
+    ${StrStr} $2 $1 "${APP_EXE}"
+    ${If} $2 != ""
+        MessageBox MB_ICONSTOP|MB_OK "HiveControl is still running. Exit it from the tray before installing or upgrading."
+        Abort
     ${EndIf}
 
     SetOutPath "$INSTDIR"
@@ -222,15 +223,6 @@ SectionEnd
 Section "Uninstall"
     SetRegView 64
 
-    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq ${APP_EXE}" /NH /FO CSV'
-    Pop $0
-    Pop $1
-    ${UnStrStr} $2 $1 "${APP_EXE}"
-    ${If} $2 != ""
-        MessageBox MB_ICONSTOP|MB_OK "HiveControl is still running. Exit it before uninstalling."
-        Quit
-    ${EndIf}
-
     nsExec::ExecToStack 'sc.exe query ${SERVICE_NAME}'
     Pop $0
     Pop $1
@@ -255,6 +247,15 @@ Section "Uninstall"
         StrCpy $2 "Failed to remove ${SERVICE_NAME}; uninstall stopped"
         Call un.CheckCriticalCommand
         Sleep 500
+    ${EndIf}
+
+    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq ${APP_EXE}" /NH /FO CSV'
+    Pop $0
+    Pop $1
+    ${UnStrStr} $2 $1 "${APP_EXE}"
+    ${If} $2 != ""
+        MessageBox MB_ICONSTOP|MB_OK "HiveControl is still running. Exit it before uninstalling."
+        Quit
     ${EndIf}
 
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="HiveControl Agent TCP"'

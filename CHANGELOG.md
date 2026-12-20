@@ -32,3 +32,6 @@
   optional Authenticode signing hooks, Windows CI and a release checklist.
 - Add RustSec dependency audit to CI and document the remaining external
   go/no-go gates in `RELEASE_CHECKLIST.md`.
+- Add an automated administrator VM acceptance script and a signed release
+  workflow with annotated-tag/version validation, Authenticode verification and
+  draft GitHub Release creation.

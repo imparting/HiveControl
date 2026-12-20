@@ -204,6 +204,17 @@ For signed releases, set `HIVECONTROL_SIGN_CERT` (PFX path),
 `HIVECONTROL_SIGN_PASSWORD` and optionally `HIVECONTROL_SIGNTOOL` /
 `HIVECONTROL_TIMESTAMP_URL`, then pass `-RequireSignature`. The complete
 go/no-go checklist is in `RELEASE_CHECKLIST.md`.
+
+In an elevated PowerShell session on a clean, interactive Windows 10/11 VM,
+run the automated install/upgrade/uninstall acceptance harness with:
+
+```powershell
+.\tools\verify-installer-admin.ps1 -InstallerPath .\dist\HiveControl-Windows-x64-Setup.exe -RequireSignature
+```
+
+Tag pushes or manual dispatch of the `Publish Signed Release` workflow build,
+sign, verify and attach a draft GitHub Release when the signing secrets and the
+protected `release` environment are configured.
 Double-clicking the
 executable starts the desktop UI; `ui` remains available as an explicit command.
 Each launch writes `%LOCALAPPDATA%\HiveControl\logs\HiveControl.startup.log`
