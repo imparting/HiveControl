@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -75,7 +75,7 @@ jobs:
           Get-Content .\dist\HiveControl-Windows-x64-OneFile.exe.sha256
 
       - name: Upload unsigned verification artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: HiveControl-windows-x64-unsigned
           path: dist/
