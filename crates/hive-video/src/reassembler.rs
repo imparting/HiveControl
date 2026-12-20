@@ -10,6 +10,10 @@ const HEARTBEAT_NACK_DEDUPE_MS: u64 = 4;
 const PREDICTION_STALL_MS: u64 = 120;
 const KEYFRAME_STALL_MS: u64 = 150;
 const MAX_FRAME_AGE_MS: u64 = 400;
+/// Wait this long for the next frame after a delivery before declaring the
+/// stream broken. At 30 fps the normal inter-frame gap is about 33 ms; polling
+/// in that gap must not clear the expected frame id.
+const NEXT_FRAME_GRACE_MS: u64 = 120;
 /// Resource ceilings for buffered (incomplete or undelivered) frames. A
 /// sender that claims many distinct frame ids could otherwise force a
 /// `count * unit` allocation per id until the stall logic reaps the head
@@ -78,6 +82,7 @@ impl Assembly {
 
 pub struct Reassembler {
     next: Option<u32>,
+    next_deadline_ms: Option<u64>,
     frames: BTreeMap<u32, Assembly>,
 }
 
@@ -85,6 +90,7 @@ impl Reassembler {
     pub fn new() -> Self {
         Self {
             next: None,
+            next_deadline_ms: None,
             frames: BTreeMap::new(),
         }
     }
@@ -168,7 +174,7 @@ impl Reassembler {
         }
 
         let mut events = Vec::new();
-        self.try_deliver(&mut events);
+        self.try_deliver(&mut events, now_ms);
         Ok(events)
     }
 
@@ -186,16 +192,25 @@ impl Reassembler {
             self.frames.retain(|_, assembly| {
                 now_ms.saturating_sub(assembly.first_seen_ms) < MAX_FRAME_AGE_MS
             });
-            if self.frames.len() < before {
+            if self.next.is_some() {
+                if self
+                    .next_deadline_ms
+                    .is_some_and(|deadline| now_ms < deadline)
+                {
+                    return Ok(Vec::new());
+                }
                 self.next = None;
-                let mut events = vec![ReassemblyEvent::NeedKeyframe];
-                self.try_deliver(&mut events);
+                self.next_deadline_ms = None;
+                let mut events = Vec::new();
+                self.try_deliver(&mut events, now_ms);
+                if events.is_empty() {
+                    events.push(ReassemblyEvent::NeedKeyframe);
+                }
                 return Ok(events);
             }
-            if self.next.is_some() {
-                self.next = None;
-                let mut events = Vec::new();
-                self.try_deliver(&mut events);
+            if self.frames.len() < before {
+                let mut events = vec![ReassemblyEvent::NeedKeyframe];
+                self.try_deliver(&mut events, now_ms);
                 return Ok(events);
             }
             return Ok(Vec::new());
@@ -221,6 +236,7 @@ impl Reassembler {
             // be repaired in time, abandon it and resume at a fresh keyframe
             // rather than freezing on one lost fragment forever.
             self.frames.remove(&next);
+            self.next_deadline_ms = None;
             let newer_key = self
                 .frames
                 .iter()
@@ -235,7 +251,7 @@ impl Reassembler {
                 self.next = None;
             }
             let mut events = vec![ReassemblyEvent::NeedKeyframe];
-            self.try_deliver(&mut events);
+            self.try_deliver(&mut events, now_ms);
             return Ok(events);
         }
         // Only NACK fragments that are provably lost/reordered: holes below
@@ -292,11 +308,11 @@ impl Reassembler {
                 }
             }
         }
-        self.try_deliver(&mut events);
+        self.try_deliver(&mut events, now_ms);
         Ok(events)
     }
 
-    fn try_deliver(&mut self, events: &mut Vec<ReassemblyEvent>) {
+    fn try_deliver(&mut self, events: &mut Vec<ReassemblyEvent>, now_ms: u64) {
         if self.next.is_none() {
             let Some(key_id) = self
                 .frames
@@ -309,6 +325,7 @@ impl Reassembler {
             };
             self.drop_before(key_id);
             self.next = Some(key_id);
+            self.next_deadline_ms = None;
         }
 
         loop {
@@ -319,6 +336,7 @@ impl Reassembler {
                 let mut frame = self.frames.remove(&next).unwrap().finish();
                 frame.id = next;
                 self.next = Some(next.wrapping_add(1));
+                self.next_deadline_ms = Some(now_ms.saturating_add(NEXT_FRAME_GRACE_MS));
                 events.push(ReassemblyEvent::Frame(frame));
                 continue;
             }
@@ -332,6 +350,7 @@ impl Reassembler {
             if let Some(key_id) = newer_key {
                 self.drop_before(key_id);
                 self.next = Some(key_id);
+                self.next_deadline_ms = None;
                 continue;
             }
             return;
@@ -364,6 +383,48 @@ mod tests {
             small: false,
             payload: vec![1u8; MAX_VIDEO_PAYLOAD],
         }
+    }
+
+    fn single_frame(id: u32, key: bool) -> VideoPacket {
+        VideoPacket {
+            frame_id: id,
+            index: 0,
+            count: 1,
+            capture_us: u64::from(id),
+            key,
+            small: true,
+            payload: vec![id as u8; 64],
+        }
+    }
+
+    #[test]
+    fn polling_between_frames_keeps_the_expected_sequence() {
+        let mut reassembler = Reassembler::new();
+        let events = reassembler.ingest(single_frame(10, true), 0).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [ReassemblyEvent::Frame(frame)] if frame.id == 10 && frame.key
+        ));
+
+        // A 30 fps source normally has a ~33 ms gap between frames. Polling
+        // during that gap must not discard the expectation for frame 11.
+        assert!(reassembler.poll(2).unwrap().is_empty());
+        let events = reassembler.ingest(single_frame(11, false), 35).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [ReassemblyEvent::Frame(frame)] if frame.id == 11 && !frame.key
+        ));
+    }
+
+    #[test]
+    fn missing_next_frame_requests_a_keyframe_after_the_grace_period() {
+        let mut reassembler = Reassembler::new();
+        reassembler.ingest(single_frame(20, true), 0).unwrap();
+        assert!(reassembler.poll(50).unwrap().is_empty());
+        let events = reassembler.poll(121).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ReassemblyEvent::NeedKeyframe)));
     }
 
     #[test]

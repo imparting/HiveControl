@@ -101,6 +101,8 @@ shared password; it does not provide end-to-end encryption or confidentiality
 against a network attacker.
 
 - Agent configuration: `%ProgramData%\HiveControl\agent.json`
+- Non-secret Agent status snapshot for the UI:
+  `%ProgramData%\HiveControl\agent-status.json`
 - UI startup/diagnostic log:
   `%LOCALAPPDATA%\HiveControl\logs\HiveControl.startup.log`. When that
   directory is not writable it falls back to
@@ -114,8 +116,14 @@ against a network attacker.
   `%APPDATA%\HiveControl\connections.json`
 
 The installer protects the Agent directory so standard users have read-only
-access while SYSTEM and Administrators can modify it. The UI requests
-elevation before changing the Agent configuration.
+access to logs and the non-secret `agent-status.json` snapshot, while
+`agent.json` is readable and writable only by SYSTEM and Administrators.
+Application writes also apply that protected DACL before the temporary config
+file is renamed into place. The UI requests elevation before changing an
+installed Agent configuration and preserves the existing password when it was
+loaded only as `password_set`. Portable, service-free configurations instead
+grant full access to the owning user, SYSTEM and Administrators, denying other
+local users.
 
 ## Physical validation status and remaining release gates
 
@@ -135,6 +143,11 @@ elevation before changing the Agent configuration.
   from firmware 1.0.1.0) and KM04 has no horizontal-wheel command. Those
   capability gaps are dropped without faulting the route; selecting Software
   provides X1/X2 and horizontal wheel on this machine.
+- On 2026-12-20 the current build passed `media-probe` with the Media
+  Foundation AMD H.264 encoder at 1920x1080, and repeated 60-frame loopback
+  `connect-probe` runs delivered about 31 fps at 3.2 Mbit/s with capture-to-
+  receive p50 13-16 ms and p95 22-24 ms. This is loopback evidence, not a
+  substitute for the multi-machine lab run below.
 - The current workstation account is not an administrator. Service
   registration, Session 1 worker launch, upgrade/uninstall, firewall behavior
   and UAC configuration write must still be verified in an administrator
@@ -145,9 +158,12 @@ elevation before changing the Agent configuration.
 
 ## Build and run
 
-Requirements: Windows x64, Rust stable (workspace MSRV 1.85), and the Windows
-SDK for full media tooling. The repository statically links the MSVC C runtime,
-so the onefile release does not require the Visual C++ redistributable.
+Requirements: Windows x64 and Rust stable (workspace MSRV 1.85). A release
+build also needs a compiler target matching the intended artifact and the
+Windows SDK (including `fxc.exe`) so GPUI shaders are embedded at build time;
+the installer additionally needs NSIS. The MSVC target configuration statically
+links the C runtime, so a onefile release built that way does not require the
+Visual C++ redistributable.
 Execute from the repository root:
 
 ```powershell
@@ -165,22 +181,30 @@ cargo run -q -p hivecontrol -- connect-probe --address 127.0.0.1:47810 --passwor
 confirmation and fragmented UDP video transport. `connect-probe` connects to a
 real Agent and prints the first video frame metadata; `--frames N` runs a
 single-window sustained measurement with FPS, keyframe count, bitrate and
-capture-to-receive latency percentiles. The release
-installer is built with:
+capture-to-receive latency percentiles. The release installer is built with:
 
 ```powershell
-cargo build --release -p hivecontrol
-.\tools\package-windows.ps1 -SkipBuild
+.\tools\package-windows.ps1 -Target x86_64-pc-windows-msvc
 ```
 
-To produce a standalone single-file executable for copying between test
-machines, run:
+The packaging script validates the KM04 hash, embedded shader/KM04 data and
+Cargo version, copies the current executable and notices into `dist`, compiles
+the NSIS installer, and writes `SHA256SUMS.txt` plus `release-manifest.json`.
+Omit `-Target` to use the rustc host target; pass `-SkipBuild` only when the
+matching release executable has already been built. To produce a standalone
+single-file executable for copying between test machines, run:
 
 ```powershell
-.\tools\package-onefile.ps1
+.\tools\package-onefile.ps1 -Target x86_64-pc-windows-msvc
 ```
 
-The result is `dist\HiveControl-Windows-x64-OneFile.exe`. Double-clicking the
+The result is `dist\HiveControl-Windows-x64-OneFile.exe`, accompanied by its
+`.sha256` file, `onefile-manifest.json` and `THIRD_PARTY_NOTICES.md`.
+For signed releases, set `HIVECONTROL_SIGN_CERT` (PFX path),
+`HIVECONTROL_SIGN_PASSWORD` and optionally `HIVECONTROL_SIGNTOOL` /
+`HIVECONTROL_TIMESTAMP_URL`, then pass `-RequireSignature`. The complete
+go/no-go checklist is in `RELEASE_CHECKLIST.md`.
+Double-clicking the
 executable starts the desktop UI; `ui` remains available as an explicit command.
 Each launch writes `%LOCALAPPDATA%\HiveControl\logs\HiveControl.startup.log`
 (falling back to `%USERPROFILE%\HiveControl\logs` if read-only) with the

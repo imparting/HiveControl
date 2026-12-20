@@ -1,0 +1,83 @@
+name: Windows CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, feat/vertical-slice, v0.2.0, v0.2.1]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --no-progress -y
+
+      - name: Locate FXC shader compiler
+        shell: pwsh
+        run: |
+          $kit = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $kit) { throw 'fxc.exe was not found in the Windows SDK' }
+          Split-Path -Parent $kit | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $kit /? | Select-Object -First 2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Workspace tests
+        run: cargo test --workspace --no-fail-fast --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit dependencies
+        run: cargo audit
+
+      - name: Loopback self-test
+        run: cargo run --locked -q -p hivecontrol -- self-test
+
+      - name: Package installer and onefile
+        shell: pwsh
+        run: |
+          .\tools\package-windows.ps1 -Target x86_64-pc-windows-msvc
+          .\tools\package-onefile.ps1 -Target x86_64-pc-windows-msvc
+
+      - name: Show release manifest
+        shell: pwsh
+        run: |
+          Get-Content .\dist\release-manifest.json
+          Get-Content .\dist\onefile-manifest.json
+          Get-Content .\dist\SHA256SUMS.txt
+          Get-Content .\dist\HiveControl-Windows-x64-OneFile.exe.sha256
+
+      - name: Upload unsigned verification artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HiveControl-windows-x64-unsigned
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

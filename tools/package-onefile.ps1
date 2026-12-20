@@ -1,49 +1,28 @@
 param(
     [switch]$SkipBuild,
-    [string]$OutputPath = ''
+    [switch]$RequireSignature,
+    [string]$OutputPath = '',
+    [string]$Target = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Resolve-Path (Join-Path $PSScriptRoot '..')
+. (Join-Path $PSScriptRoot 'package-common.ps1')
+$root = Get-HiveControlRoot
 Push-Location $root
 try {
-    $km04 = Join-Path $root 'third_party\km04\gbild64.dll'
-    $expectedKm04Hash = 'BF4AD1EBE8DDF168369F536663331A3658D9F75834444FAD435729FE1DE889EA'
-    $actualKm04Hash = (Get-FileHash -LiteralPath $km04 -Algorithm SHA256).Hash
-    if ($actualKm04Hash -ne $expectedKm04Hash) {
-        throw "unexpected gbild64.dll SHA-256: $actualKm04Hash"
-    }
+    $rustTarget = Resolve-HiveControlTarget -Requested $Target
+    $version = Get-HiveControlVersion -Root $root
+    $commit = Get-HiveControlCommitInfo -Root $root
+    $null = Assert-HiveControlKm04Hash -Root $root
 
     if (-not $SkipBuild) {
-        cargo build --release --locked --target x86_64-pc-windows-msvc -p hivecontrol
+        Initialize-HiveControlBuildEnvironment -Target $rustTarget
+        cargo build --release --locked --target $rustTarget -p hivecontrol
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
     }
 
-    $source = Join-Path $root 'target\x86_64-pc-windows-msvc\release\hivecontrol.exe'
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw 'release executable not found; run without -SkipBuild first'
-    }
-
-    # Release GPUI must embed precompiled shader bytes. If debug assertions are
-    # accidentally enabled for gpui-pre-windows, shaders.hlsl is loaded at runtime
-    # from the build machine's Cargo registry and portable copies fail elsewhere.
-    $releaseImageText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($source))
-    foreach ($forbidden in @(
-        'shaders.hlsl',
-        'D3DCompileFromFile',
-        'third_party/km04',
-        'HiveControl\apps\hivecontrol'
-    )) {
-        if ($releaseImageText.Contains($forbidden)) {
-            throw "release executable contains build-machine/source dependency marker: $forbidden"
-        }
-    }
-    if (-not $releaseImageText.Contains('DXBC')) {
-        throw 'release executable is missing embedded compiled DirectX shader data'
-    }
-    if (-not $releaseImageText.Contains('setclientscreenresolution')) {
-        throw 'release executable is missing embedded KM04 runtime data'
-    }
+    $source = Join-Path $root "target\$rustTarget\release\hivecontrol.exe"
+    Assert-HiveControlReleaseBinary -Path $source -Version $version
 
     $destination = if ([string]::IsNullOrWhiteSpace($OutputPath)) {
         Join-Path $root 'dist\HiveControl-Windows-x64-OneFile.exe'
@@ -57,10 +36,22 @@ try {
         New-Item -ItemType Directory -Force -Path $outputDirectory | Out-Null
     }
     Copy-Item -LiteralPath $source -Destination $destination -Force
+    Invoke-HiveControlSign -Path $destination
+    if ($RequireSignature) {
+        Assert-HiveControlSignature -Path $destination
+    }
+    $notice = Join-Path $root 'THIRD_PARTY_NOTICES.md'
+    if ($outputDirectory) {
+        Copy-Item -LiteralPath $notice -Destination $outputDirectory -Force
+    }
+
+    $name = Split-Path -Leaf $destination
+    Write-HiveControlSha256Sums -OutputDirectory $outputDirectory -FileNames @($name) -ChecksumFile ("$name.sha256")
+    Write-HiveControlReleaseManifest -OutputDirectory $outputDirectory -Version $version -Commit $commit.Commit -Dirty $commit.Dirty -Target $rustTarget -FileNames @($name, 'THIRD_PARTY_NOTICES.md') -ManifestFile 'onefile-manifest.json'
 
     $artifact = Get-Item -LiteralPath $destination
     $sizeMiB = $artifact.Length / 1MB
-    Write-Host ("Onefile runtime: {0} ({1:N1} MiB)" -f $artifact.FullName, $sizeMiB)
+    Write-Host ("Onefile runtime: {0} ({1:N1} MiB, version {2}, {3})" -f $artifact.FullName, $sizeMiB, $version, $rustTarget)
 } finally {
     Pop-Location
 }

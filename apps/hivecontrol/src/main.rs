@@ -11,7 +11,10 @@ use hive_protocol::discovery::{
     AdvertisedDisplay, DiscoveryReply, DEFAULT_DISCOVERY_PORT, DISCOVERY_VERSION,
 };
 use hive_protocol::video::{DisplayMode, VideoProfile};
-use hive_service::config::{read_config_from, write_config};
+use hive_service::config::{
+    apply_config_update, config_path, read_config_from, read_config_update_from, validate_config,
+    write_config, AgentConfigFile,
+};
 use hive_sinks::km04::{windows::WindowsKm04Backend, DisplayGeometry, Km04Sink};
 use hive_sinks::software::WindowsSoftwareSink;
 use hive_sinks::{InputSink, ManagedSink, SinkControl};
@@ -204,9 +207,21 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         CliCommand::Service => hive_service::windows_service::run_service()?,
         CliCommand::ApplyAgentConfig { request } => {
             let path = std::path::PathBuf::from(request);
-            let config = read_config_from(&path).with_context(|| {
+            let update = read_config_update_from(&path).with_context(|| {
                 format!("read elevated Agent config request {}", path.display())
             })?;
+            let current_path = config_path();
+            let current = if current_path.exists() {
+                read_config_from(&current_path).with_context(|| {
+                    format!(
+                        "read existing Agent configuration {}",
+                        current_path.display()
+                    )
+                })?
+            } else {
+                AgentConfigFile::default()
+            };
+            let config = apply_config_update(&current, &update);
             let result = write_config(&config)
                 .with_context(|| format!("apply elevated Agent config request {}", path.display()));
             let _ = std::fs::remove_file(&path);
@@ -219,6 +234,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             if !config.enabled {
                 anyhow::bail!("Agent worker configuration is disabled");
             }
+            validate_config(&config).context("validate Agent worker configuration")?;
             runtime()?.block_on(run_agent(
                 config.listen,
                 config.password,

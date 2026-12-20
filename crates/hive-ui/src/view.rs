@@ -9,7 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent as InputStateEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
@@ -19,8 +19,8 @@ use hive_protocol::control::ControlReject;
 use hive_protocol::discovery::{AdvertisedDisplay, DEFAULT_DISCOVERY_PORT};
 use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_service::config::{
-    default_machine_name, read_config, write_config, write_config_to, AgentConfigFile,
-    DEFAULT_LISTEN,
+    apply_config_update, config_path, default_machine_name, read_config_for_ui, read_config_from,
+    write_config, write_config_update_to, AgentConfigFile, AgentConfigUpdate, DEFAULT_LISTEN,
 };
 use hive_transport::client::{normalize_agent_address, AgentClient, ClientError};
 use hive_transport::discovery::{default_ipv4_targets, discover_once};
@@ -258,11 +258,32 @@ enum SaveOutcome {
     ElevationRequested,
 }
 
-fn save_agent_config(config: &AgentConfigFile) -> anyhow::Result<SaveOutcome> {
-    match write_config(config) {
+fn password_update_value(changed: bool, known: bool, set: bool, value: String) -> Option<String> {
+    if changed || known {
+        Some(value)
+    } else if set {
+        None
+    } else {
+        Some(String::new())
+    }
+}
+
+fn write_agent_update(update: &AgentConfigUpdate) -> anyhow::Result<()> {
+    let path = config_path();
+    let current = if path.exists() {
+        read_config_from(&path)?
+    } else {
+        AgentConfigFile::default()
+    };
+    let config = apply_config_update(&current, update);
+    write_config(&config)
+}
+
+fn save_agent_config(update: &AgentConfigUpdate) -> anyhow::Result<SaveOutcome> {
+    match write_agent_update(update) {
         Ok(()) => Ok(SaveOutcome::Applied),
         Err(error) if is_permission_error(&error) => {
-            request_elevated_agent_config(config)?;
+            request_elevated_agent_config(update)?;
             Ok(SaveOutcome::ElevationRequested)
         }
         Err(error) => Err(error),
@@ -278,7 +299,7 @@ fn is_permission_error(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(windows)]
-fn request_elevated_agent_config(config: &AgentConfigFile) -> anyhow::Result<()> {
+fn request_elevated_agent_config(update: &AgentConfigUpdate) -> anyhow::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -290,7 +311,7 @@ fn request_elevated_agent_config(config: &AgentConfigFile) -> anyhow::Result<()>
         .join("HiveControl")
         .join("elevated");
     let request = local.join(format!("apply-agent-{}.json", std::process::id()));
-    write_config_to(&request, config).map_err(|error| {
+    write_config_update_to(&request, update).map_err(|error| {
         anyhow::anyhow!(
             "write elevated Agent config request {}: {error:#}",
             request.display()
@@ -330,7 +351,7 @@ fn request_elevated_agent_config(config: &AgentConfigFile) -> anyhow::Result<()>
 }
 
 #[cfg(not(windows))]
-fn request_elevated_agent_config(_: &AgentConfigFile) -> anyhow::Result<()> {
+fn request_elevated_agent_config(_: &AgentConfigUpdate) -> anyhow::Result<()> {
     anyhow::bail!("administrator elevation is only implemented on Windows")
 }
 
@@ -509,6 +530,9 @@ pub struct MainView {
     model: UiModel,
     agent_name: Entity<InputState>,
     agent_password: Entity<InputState>,
+    agent_password_known: bool,
+    agent_password_set: bool,
+    agent_password_changed: bool,
     agent_listen: String,
     workspace_name: Entity<InputState>,
     messages: futures_mpsc::UnboundedSender<UiMessage>,
@@ -544,7 +568,10 @@ impl MainView {
             agent_service_installed() && (agent_service_running() || request_service_start());
         let connections = SavedConnections::load();
         let workspaces = Workspaces::load();
-        let agent_config = read_config();
+        let ui_agent_config = read_config_for_ui();
+        let agent_config = ui_agent_config.config;
+        let agent_password_known = ui_agent_config.password_known;
+        let agent_password_set = ui_agent_config.password_set;
         let agent_listen = if agent_config.listen.trim().is_empty() {
             DEFAULT_LISTEN.to_owned()
         } else {
@@ -576,16 +603,30 @@ impl MainView {
             let state = InputState::new(window, cx).placeholder("本机名称（默认电脑名）");
             state.default_value(agent_name_text)
         });
+        let password_placeholder = if agent_password_set {
+            "\u{8fde}\u{63a5}\u{5bc6}\u{7801}\u{ff08}\u{7559}\u{7a7a}\u{4fdd}\u{6301}\u{73b0}\u{6709}\u{5bc6}\u{7801}\u{ff09}"
+        } else {
+            "\u{8fde}\u{63a5}\u{5bc6}\u{7801}\u{ff08}\u{53ef}\u{7559}\u{7a7a}\u{ff0c}\u{8868}\u{793a}\u{65e0}\u{5bc6}\u{7801}\u{ff09}"
+        };
         let agent_password = cx.new(|cx| {
             let state = InputState::new(window, cx)
-                .placeholder("连接密码（可留空，表示无密码）")
+                .placeholder(password_placeholder)
                 .masked(true);
-            if agent_config.password.is_empty() {
-                state
-            } else {
+            if agent_password_known && !agent_config.password.is_empty() {
                 state.default_value(agent_config.password)
+            } else {
+                state
             }
         });
+        let password_subscription = cx.subscribe(
+            &agent_password,
+            |this: &mut Self, _, event: &InputStateEvent, cx| {
+                if matches!(event, InputStateEvent::Change) {
+                    this.agent_password_changed = true;
+                    cx.notify();
+                }
+            },
+        );
         let initial_workspace_name = workspaces
             .active_workspace()
             .map(|workspace| workspace.name.clone())
@@ -617,6 +658,9 @@ impl MainView {
             model,
             agent_name,
             agent_password,
+            agent_password_known,
+            agent_password_set,
+            agent_password_changed: false,
             agent_listen,
             workspace_name,
             messages,
@@ -635,7 +679,7 @@ impl MainView {
             service_managed,
             local_agent: None,
             _tray: tray,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![password_subscription],
         };
 
         if view.model.agent_enabled && !view.service_managed {
@@ -991,18 +1035,33 @@ impl MainView {
         } else {
             name
         };
-        let password = self.agent_password.read(cx).value().to_string();
-        let config = AgentConfigFile {
+        let password_value = self.agent_password.read(cx).value().to_string();
+        let password = password_update_value(
+            self.agent_password_changed,
+            self.agent_password_known,
+            self.agent_password_set,
+            password_value,
+        );
+        let update = AgentConfigUpdate {
             enabled,
             listen: self.agent_listen.clone(),
-            password,
             name: name.clone(),
+            password,
         };
         let previous_enabled = self.model.agent_enabled;
-        match save_agent_config(&config) {
+        let saved_password = update.password.clone();
+        let save_result = save_agent_config(&update);
+        if save_result.is_ok() {
+            if let Some(password) = saved_password {
+                self.agent_password_known = true;
+                self.agent_password_set = !password.is_empty();
+                self.agent_password_changed = false;
+            }
+        }
+        match save_result {
             Ok(SaveOutcome::Applied) if enabled => {
                 self.model.agent_enabled = true;
-                self.model.agent_port = listen_port(&config.listen);
+                self.model.agent_port = listen_port(&update.listen);
                 if self.service_managed {
                     self.stop_local_agent();
                     self.model.agent_sink = "等待本机 Agent 服务上线".into();
@@ -1016,7 +1075,7 @@ impl MainView {
                             startup_event("info", "agent", "portable local Agent worker started");
                             self.model.agent_sink = "便携模式已启动，等待本机 Agent 上线".into();
                             self.launch_notice =
-                                Some(format!("已开启本机被控：{}（{}）", name, config.listen));
+                                Some(format!("已开启本机被控：{}（{}）", name, update.listen));
                         }
                         Err(error) => {
                             startup_event(
@@ -3094,7 +3153,27 @@ fn verify_many_blocking(devices: Vec<VerifiedDeviceResult>) -> Vec<VerifiedDevic
 
 #[cfg(test)]
 mod service_state_tests {
-    use super::{device_is_local, sc_query_indicates_running};
+    use super::{device_is_local, password_update_value, sc_query_indicates_running};
+
+    #[test]
+    fn password_update_preserves_unreadable_existing_secret() {
+        assert_eq!(
+            password_update_value(false, false, true, String::new()),
+            None
+        );
+        assert_eq!(
+            password_update_value(true, false, true, "new".into()),
+            Some("new".into())
+        );
+        assert_eq!(
+            password_update_value(false, true, true, "known".into()),
+            Some("known".into())
+        );
+        assert_eq!(
+            password_update_value(false, false, false, String::new()),
+            Some(String::new())
+        );
+    }
 
     #[test]
     fn sc_query_state_parsing_distinguishes_running_from_stopped() {
