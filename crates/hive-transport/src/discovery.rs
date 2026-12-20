@@ -18,10 +18,10 @@ pub struct DiscoveredAgent {
 }
 
 #[derive(Clone, Copy)]
-struct LocalNet {
-    ip: u32,
-    mask: u32,
-    tunnel: bool,
+pub(crate) struct LocalNet {
+    pub(crate) ip: u32,
+    pub(crate) mask: u32,
+    pub(crate) tunnel: bool,
 }
 
 pub async fn serve_discovery(socket: UdpSocket, reply: DiscoveryReply) -> io::Result<()> {
@@ -63,7 +63,7 @@ pub fn default_ipv4_targets(port: u16) -> Vec<SocketAddr> {
 }
 
 #[cfg(windows)]
-fn local_nets() -> Vec<LocalNet> {
+pub(crate) fn local_nets() -> Vec<LocalNet> {
     use windows::Win32::NetworkManagement::IpHelper::*;
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
@@ -121,7 +121,7 @@ fn local_nets() -> Vec<LocalNet> {
 }
 
 #[cfg(not(windows))]
-fn local_nets() -> Vec<LocalNet> {
+pub(crate) fn local_nets() -> Vec<LocalNet> {
     Vec::new()
 }
 

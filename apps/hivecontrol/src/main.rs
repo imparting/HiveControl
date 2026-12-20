@@ -12,14 +12,15 @@ use hive_protocol::discovery::{
 };
 use hive_protocol::video::{DisplayMode, VideoProfile};
 use hive_service::config::{
-    apply_config_update, config_path, read_config_from, read_config_update_from, validate_config,
-    write_config, AgentConfigFile,
+    apply_config_update, clear_presence_status, config_path, read_config_from,
+    read_config_update_from, validate_config, write_config, write_presence_status, AgentConfigFile,
 };
 use hive_sinks::km04::{windows::WindowsKm04Backend, DisplayGeometry, Km04Sink};
 use hive_sinks::software::WindowsSoftwareSink;
 use hive_sinks::{InputSink, ManagedSink, SinkControl};
 use hive_transport::client::{normalize_agent_address, AgentClient};
 use hive_transport::discovery::serve_discovery_with_status;
+use hive_transport::presence::{publish_agent_presence, serve_agent_discovery, ControllerTracker};
 use hive_transport::server::{
     serve_agent_with_udp, AgentConfig, AgentLogger, AgentVideoSource, ClipboardAccess,
     DisplayControl,
@@ -393,6 +394,7 @@ async fn run_agent(
     // Cursor feedback and display geometry must share physical pixel coordinates
     // regardless of the Windows display scaling (DPI) configured on the Agent.
     ensure_agent_dpi_awareness();
+    clear_presence_status();
     let displays = hive_media::displays::all();
     let display = hive_media::displays::choose(&displays, 0)
         .context("no Desktop Duplication display is available")?;
@@ -522,11 +524,23 @@ async fn run_agent(
     );
     let announcement_extra = announcement.clone();
     let discovery_sink_control_extra = Arc::clone(&discovery_sink_control);
-    let discovery_task = tokio::spawn(serve_discovery_with_status(
-        discovery,
-        announcement,
-        move || discovery_sink_control.status(),
-    ));
+    let controller_tracker = Arc::new(ControllerTracker::new(announcement.agent_id));
+    let discovery_task = if discovery_port == DEFAULT_DISCOVERY_PORT {
+        let status_control = Arc::clone(&discovery_sink_control);
+        let tracker = Arc::clone(&controller_tracker);
+        tokio::spawn(serve_agent_discovery(
+            discovery,
+            announcement.clone(),
+            move || status_control.status(),
+            tracker,
+        ))
+    } else {
+        tokio::spawn(serve_discovery_with_status(
+            discovery,
+            announcement.clone(),
+            move || discovery_sink_control.status(),
+        ))
+    };
     let mut extra_discovery_tasks = Vec::new();
     for port in discovery_ports(tcp.port()) {
         if port == discovery_port {
@@ -534,13 +548,52 @@ async fn run_agent(
         }
         if let Ok(extra_socket) = UdpSocket::bind((tcp.ip(), port)).await {
             let status_control = Arc::clone(&discovery_sink_control_extra);
-            extra_discovery_tasks.push(tokio::spawn(serve_discovery_with_status(
-                extra_socket,
-                announcement_extra.clone(),
-                move || status_control.status(),
-            )));
+            if port == DEFAULT_DISCOVERY_PORT {
+                let tracker = Arc::clone(&controller_tracker);
+                extra_discovery_tasks.push(tokio::spawn(serve_agent_discovery(
+                    extra_socket,
+                    announcement_extra.clone(),
+                    move || status_control.status(),
+                    tracker,
+                )));
+            } else {
+                extra_discovery_tasks.push(tokio::spawn(serve_discovery_with_status(
+                    extra_socket,
+                    announcement_extra.clone(),
+                    move || status_control.status(),
+                )));
+            }
         }
     }
+    let presence_base = announcement;
+    let presence_display = display.clone();
+    let presence_control = Arc::clone(&sink_control);
+    let (presence_stop_tx, mut presence_stop_rx) = tokio::sync::watch::channel(false);
+    let presence_task = tokio::spawn(publish_agent_presence(
+        move || {
+            let mut reply = presence_base.clone();
+            reply.sink_status = Some(presence_control.status());
+            if let Ok(mode) = hive_media::resolution::current_mode(&presence_display) {
+                if let Some(display) = reply.displays.first_mut() {
+                    display.id = mode.display_id;
+                    display.width = mode.width;
+                    display.height = mode.height;
+                    display.refresh_hz = mode.refresh_hz;
+                    display.primary = mode.primary;
+                }
+            }
+            reply
+        },
+        DEFAULT_DISCOVERY_PORT,
+        async move {
+            let _ = presence_stop_rx.changed().await;
+        },
+    ));
+    let (report_stop_tx, report_stop_rx) = tokio::sync::watch::channel(false);
+    let report_task = tokio::spawn(report_controller_presence(
+        Arc::clone(&controller_tracker),
+        report_stop_rx,
+    ));
     println!("Agent listening on {tcp} (UDP {media_port}, discovery {discovery_port})");
     let release_sink = Arc::clone(&sink);
     let serve_future = serve_agent_with_udp(
@@ -591,6 +644,28 @@ async fn run_agent(
     } else {
         serve_future.await
     };
+    let _ = presence_stop_tx.send(true);
+    match presence_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = hive_service::logging::append_event(
+                hive_service::logging::AGENT_LOG_FILE,
+                "warn",
+                "presence_stop",
+                &format!("LAN presence publisher failed: {error}"),
+            );
+        }
+        Err(error) => {
+            let _ = hive_service::logging::append_event(
+                hive_service::logging::AGENT_LOG_FILE,
+                "warn",
+                "presence_stop",
+                &format!("LAN presence publisher task failed: {error}"),
+            );
+        }
+    }
+    let _ = report_stop_tx.send(true);
+    let _ = report_task.await;
     discovery_task.abort();
     for task in extra_discovery_tasks {
         task.abort();
@@ -608,6 +683,21 @@ async fn run_agent(
     result?;
     Ok(())
 }
+async fn report_controller_presence(
+    tracker: Arc<ControllerTracker>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let count = tracker.active_count(tokio::time::Instant::now());
+        let _ = write_presence_status(count);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            _ = stop.changed() => break,
+        }
+    }
+    clear_presence_status();
+}
+
 struct WindowsDisplayControl {
     display: hive_media::Display,
     sinks: Arc<ManagedSink>,
@@ -685,47 +775,7 @@ impl ClipboardAccess for WindowsClipboardBridge {
     }
 }
 fn stable_agent_id() -> Uuid {
-    use windows::core::w;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-    let mut buffer = [0u16; 128];
-    let mut bytes = (buffer.len() * 2) as u32;
-    let result = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            w!("SOFTWARE\\Microsoft\\Cryptography"),
-            w!("MachineGuid"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
-            Some(&mut bytes),
-        )
-    };
-    if result.is_ok() {
-        let length = (bytes as usize / 2).min(buffer.len());
-        let value = String::from_utf16_lossy(&buffer[..length]);
-        if let Ok(id) =
-            Uuid::parse_str(value.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
-        {
-            return id;
-        }
-    }
-    let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "HiveControl".into());
-    let mut bytes = [0u8; 16];
-    for (index, slot) in bytes.iter_mut().enumerate() {
-        let mut hash = if index % 2 == 0 {
-            0xcbf29ce484222325u64
-        } else {
-            0x84222325cbf29ce4u64
-        };
-        for (offset, byte) in machine.bytes().enumerate() {
-            hash ^= u64::from(byte)
-                .wrapping_add(index as u64)
-                .wrapping_add(offset as u64);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        *slot = (hash as u8) ^ ((hash >> 32) as u8);
-    }
-    Uuid::from_bytes(bytes)
+    hive_service::config::stable_machine_id()
 }
 /// Pinned KM04 SDK runtime embedded so the release EXE is independently
 /// portable. SHA-256: BF4AD1EBE8DDF168369F536663331A3658D9F75834444FAD435729FE1DE889EA

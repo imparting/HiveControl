@@ -14,6 +14,62 @@ pub fn default_machine_name() -> String {
         .unwrap_or_else(|| "HiveControl Agent".into())
 }
 
+/// Stable machine-derived id shared by the Agent worker, Controller UI and
+/// presence announcements, so a local role switch keeps the same peer id.
+#[cfg(windows)]
+pub fn stable_machine_id() -> uuid::Uuid {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut buffer = [0u16; 128];
+    let mut bytes = (buffer.len() * 2) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Cryptography"),
+            w!("MachineGuid"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut bytes),
+        )
+    };
+    if result.is_ok() {
+        let length = (bytes as usize / 2).min(buffer.len());
+        let value = String::from_utf16_lossy(&buffer[..length]);
+        if let Ok(id) =
+            uuid::Uuid::parse_str(value.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        {
+            return id;
+        }
+    }
+    fallback_machine_id()
+}
+
+#[cfg(not(windows))]
+pub fn stable_machine_id() -> uuid::Uuid {
+    fallback_machine_id()
+}
+
+fn fallback_machine_id() -> uuid::Uuid {
+    let machine = default_machine_name();
+    let mut bytes = [0u8; 16];
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        let mut hash = if index % 2 == 0 {
+            0xcbf29ce484222325u64
+        } else {
+            0x84222325cbf29ce4u64
+        };
+        for (offset, byte) in machine.bytes().enumerate() {
+            hash ^= u64::from(byte)
+                .wrapping_add(index as u64)
+                .wrapping_add(offset as u64);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        *slot = (hash as u8) ^ ((hash >> 32) as u8);
+    }
+    uuid::Uuid::from_bytes(bytes)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfigFile {
@@ -109,6 +165,62 @@ pub fn config_path() -> PathBuf {
 
 fn summary_path_for(config_path: &Path) -> PathBuf {
     config_path.with_file_name("agent-status.json")
+}
+
+/// Short-lived local handoff from the Agent worker (which owns UDP 47812)
+/// to the controlled-mode UI. It is never used for authentication or remote
+/// control; it only reports the read-only Controller presence count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PresenceStatusFile {
+    pub enabled: bool,
+    pub controllers: usize,
+    pub updated_unix_ms: u64,
+}
+
+impl PresenceStatusFile {
+    pub fn is_fresh(&self, max_age_ms: u64) -> bool {
+        unix_time_ms().saturating_sub(self.updated_unix_ms) <= max_age_ms
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or_default()
+}
+
+pub fn presence_status_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HIVECONTROL_PRESENCE_STATUS") {
+        return PathBuf::from(path);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local)
+            .join("HiveControl")
+            .join("presence-status.json");
+    }
+    std::env::temp_dir()
+        .join("HiveControl")
+        .join("presence-status.json")
+}
+
+pub fn write_presence_status(controllers: usize) -> Result<()> {
+    let status = PresenceStatusFile {
+        enabled: true,
+        controllers,
+        updated_unix_ms: unix_time_ms(),
+    };
+    let bytes = serde_json::to_vec_pretty(&status).context("serialize presence status")?;
+    atomic_write(&presence_status_path(), &bytes, None)
+}
+
+pub fn read_presence_status() -> Option<PresenceStatusFile> {
+    let bytes = std::fs::read(presence_status_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn clear_presence_status() {
+    let _ = std::fs::remove_file(presence_status_path());
 }
 
 pub fn read_config() -> AgentConfigFile {
@@ -714,5 +826,51 @@ mod acl_tests {
         );
         assert_eq!(read_config_from(&path).unwrap().password, "portable-secret");
         std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn switching_to_controller_mode_preserves_the_agent_configuration() {
+        let current = AgentConfigFile {
+            enabled: true,
+            listen: "0.0.0.0:5000".into(),
+            password: "keep-this-secret".into(),
+            name: "LAB-CONTROLLED".into(),
+        };
+        let disable = AgentConfigUpdate {
+            enabled: false,
+            listen: current.listen.clone(),
+            name: current.name.clone(),
+            password: None,
+        };
+        let controller_mode = apply_config_update(&current, &disable);
+        assert!(!controller_mode.enabled);
+        assert_eq!(controller_mode.listen, current.listen);
+        assert_eq!(controller_mode.name, current.name);
+        assert_eq!(controller_mode.password, current.password);
+
+        let enable = AgentConfigUpdate {
+            enabled: true,
+            ..disable
+        };
+        let controlled_mode = apply_config_update(&controller_mode, &enable);
+        assert!(controlled_mode.enabled);
+        assert_eq!(controlled_mode.listen, current.listen);
+        assert_eq!(controlled_mode.name, current.name);
+        assert_eq!(controlled_mode.password, current.password);
+    }
+
+    #[test]
+    fn local_presence_handoff_is_only_fresh_for_a_short_window() {
+        let now = unix_time_ms();
+        let fresh = PresenceStatusFile {
+            enabled: true,
+            controllers: 3,
+            updated_unix_ms: now,
+        };
+        assert!(fresh.is_fresh(10_000));
+        let stale = PresenceStatusFile {
+            updated_unix_ms: now.saturating_sub(11_000),
+            ..fresh
+        };
+        assert!(!stale.is_fresh(10_000));
     }
 }

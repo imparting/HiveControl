@@ -7,7 +7,13 @@ use crate::NO_UDP_MAGIC;
 
 pub const D_REQUEST: u8 = 0x30;
 pub const D_REPLY: u8 = 0x31;
+pub const D_ANNOUNCE: u8 = 0x32;
+pub const D_BYE: u8 = 0x33;
 pub const DISCOVERY_VERSION: u16 = 3;
+/// Independent wire version for the event-driven presence packets. Keeping
+/// this separate means old Query/Reply peers remain compatible when presence
+/// packets gain fields.
+pub const PRESENCE_VERSION: u16 = 1;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 47812;
 const HEADER_LEN: usize = 8;
 
@@ -24,7 +30,7 @@ pub struct AdvertisedDisplay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryReply {
     pub version: u16,
-    /// Stable machine-derived Agent id. Hosts use this to keep workbench slots
+    /// Stable machine-derived peer id. Hosts use this to keep workbench slots
     /// attached when the controlled machine is renamed or changes IP.
     pub agent_id: Uuid,
     pub tcp_port: u16,
@@ -33,6 +39,34 @@ pub struct DiscoveryReply {
     pub displays: Vec<AdvertisedDisplay>,
     pub agent_enabled: bool,
     pub sink_status: Option<SinkStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PresenceRole {
+    Agent = 1,
+    Controller = 2,
+}
+
+impl PresenceRole {
+    fn from_byte(value: u8) -> Result<Self, DiscoveryError> {
+        match value {
+            1 => Ok(Self::Agent),
+            2 => Ok(Self::Controller),
+            _ => Err(DiscoveryError::InvalidData("unknown presence role")),
+        }
+    }
+}
+
+/// Event-driven LAN presence. `boot_id` changes on every process/session
+/// start and `seq` increases for each packet, so receivers can reject delayed
+/// or reordered UDP datagrams from an older sender incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceMessage {
+    pub role: PresenceRole,
+    pub boot_id: Uuid,
+    pub seq: u64,
+    pub reply: DiscoveryReply,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -70,6 +104,58 @@ pub fn decode_request(bytes: &[u8]) -> Result<u16, DiscoveryError> {
         return Err(DiscoveryError::UnsupportedVersion);
     }
     Ok(version)
+}
+
+pub fn encode_announce(message: &PresenceMessage) -> Result<Vec<u8>, DiscoveryError> {
+    encode_presence(D_ANNOUNCE, message)
+}
+
+pub fn decode_announce(bytes: &[u8]) -> Result<PresenceMessage, DiscoveryError> {
+    decode_presence(D_ANNOUNCE, bytes)
+}
+
+pub fn encode_bye(message: &PresenceMessage) -> Result<Vec<u8>, DiscoveryError> {
+    encode_presence(D_BYE, message)
+}
+
+pub fn decode_bye(bytes: &[u8]) -> Result<PresenceMessage, DiscoveryError> {
+    decode_presence(D_BYE, bytes)
+}
+
+fn encode_presence(kind: u8, message: &PresenceMessage) -> Result<Vec<u8>, DiscoveryError> {
+    if message.reply.version != DISCOVERY_VERSION {
+        return Err(DiscoveryError::UnsupportedVersion);
+    }
+    let mut bytes = header(kind);
+    bytes.extend_from_slice(&PRESENCE_VERSION.to_le_bytes());
+    bytes.push(message.role as u8);
+    bytes.extend_from_slice(message.boot_id.as_bytes());
+    bytes.extend_from_slice(&message.seq.to_le_bytes());
+    bytes.extend_from_slice(&encode_reply(&message.reply)?);
+    Ok(bytes)
+}
+
+fn decode_presence(kind: u8, bytes: &[u8]) -> Result<PresenceMessage, DiscoveryError> {
+    if bytes.len() < HEADER_LEN + 2 {
+        return Err(DiscoveryError::Truncated);
+    }
+    check_header(bytes, kind)?;
+    let mut cursor = Cursor::new(bytes, HEADER_LEN);
+    let version = cursor.u16()?;
+    if version != PRESENCE_VERSION {
+        return Err(DiscoveryError::UnsupportedVersion);
+    }
+    let role = PresenceRole::from_byte(cursor.u8()?)?;
+    let boot_id = Uuid::from_slice(cursor.take(16)?)
+        .map_err(|_| DiscoveryError::InvalidData("invalid presence boot id"))?;
+    let seq = cursor.u64()?;
+    let reply = decode_reply(&bytes[cursor.offset..])?;
+    Ok(PresenceMessage {
+        role,
+        boot_id,
+        seq,
+        reply,
+    })
 }
 
 pub fn encode_reply(reply: &DiscoveryReply) -> Result<Vec<u8>, DiscoveryError> {

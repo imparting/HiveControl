@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -16,14 +17,19 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use hive_console::backend::{ConnectRequest, ConsoleLaunch, LaunchSlot};
 use hive_protocol::control::ControlReject;
-use hive_protocol::discovery::{AdvertisedDisplay, DEFAULT_DISCOVERY_PORT};
+use hive_protocol::discovery::{
+    AdvertisedDisplay, DiscoveryReply, DEFAULT_DISCOVERY_PORT, DISCOVERY_VERSION,
+};
 use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_service::config::{
     apply_config_update, config_path, default_machine_name, read_config_for_ui, read_config_from,
     write_config, write_config_update_to, AgentConfigFile, AgentConfigUpdate, DEFAULT_LISTEN,
 };
 use hive_transport::client::{normalize_agent_address, AgentClient, ClientError};
-use hive_transport::discovery::{default_ipv4_targets, discover_once};
+use hive_transport::discovery::discover_once;
+use hive_transport::presence::{
+    run_controller_presence, ControllerCommand, PresenceEvent, PresenceSnapshot,
+};
 use uuid::Uuid;
 
 use crate::connections::SavedConnections;
@@ -246,6 +252,7 @@ fn request_service_start() -> bool {
 /// Local-device test for discovery results. The name-only fallback applies
 /// merely to loopback replies (our own broadcast heard locally); a remote
 /// machine that merely shares our computer name must stay visible.
+#[cfg_attr(not(test), allow(dead_code))]
 fn device_is_local(address: &str, name: &str, local_address: &str, local_name: &str) -> bool {
     normalize_agent_address(address) == local_address
         || (address.starts_with("127.")
@@ -421,6 +428,12 @@ struct DiscoveredDevice {
     sink_status: Option<SinkStatus>,
 }
 
+#[derive(Debug, Clone)]
+struct LocalSinkSnapshot {
+    device: Option<DiscoveredDevice>,
+    online_controllers: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeviceAuthState {
     Unverified,
@@ -479,8 +492,10 @@ struct VerifiedDeviceResult {
 }
 
 enum UiMessage {
-    Discovery(Result<Vec<DiscoveredDevice>, String>),
-    RefreshDiscovery,
+    Presence(PresenceEvent),
+    PresenceFailed(String),
+    RetryControllerPresence,
+    LocalSinkStatus(Result<LocalSinkSnapshot, String>),
     VerifyDone(VerifiedDeviceResult),
     WorkspaceVerifyDone {
         workspace_id: Uuid,
@@ -506,6 +521,11 @@ struct SlotDrag {
     workspace_id: Uuid,
     slot: usize,
     label: String,
+}
+
+struct ControllerPresenceSession {
+    commands: tokio::sync::mpsc::UnboundedSender<ControllerCommand>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 struct DragChip {
@@ -538,6 +558,9 @@ pub struct MainView {
     messages: futures_mpsc::UnboundedSender<UiMessage>,
     discovered: Vec<DiscoveredDevice>,
     discovering: bool,
+    online_controllers: usize,
+    controller_presence: Option<ControllerPresenceSession>,
+    local_agent_mode: Arc<AtomicBool>,
     device_auth: HashMap<Uuid, DeviceAuthState>,
     device_passwords: HashMap<Uuid, Entity<InputState>>,
     connections: SavedConnections,
@@ -588,8 +611,9 @@ impl MainView {
         model.agent_sink = if model.agent_enabled {
             "等待本机 Agent 上线并上报 Sink 状态".into()
         } else {
-            "允许被控已关闭".into()
+            "控制端模式（本机被控配置已禁用）".into()
         };
+        let local_agent_mode = Arc::new(AtomicBool::new(model.agent_enabled));
         startup_event(
             "info",
             "agent",
@@ -666,6 +690,9 @@ impl MainView {
             messages,
             discovered: Vec::new(),
             discovering: false,
+            online_controllers: 0,
+            controller_presence: None,
+            local_agent_mode,
             device_auth: HashMap::new(),
             device_passwords: HashMap::new(),
             connections,
@@ -695,35 +722,124 @@ impl MainView {
                         "agent",
                         &format!("portable local Agent start failed: {error:#}"),
                     );
-                    view.model.agent_enabled = false;
-                    view.model.agent_sink = "允许被控已关闭".into();
+                    view.set_agent_enabled(false);
+                    view.model.agent_sink = "控制端模式（本机被控配置已禁用）".into();
                     view.alert_notice = Some(format!("启动本机被控失败：{error:#}"));
                 }
             }
         }
 
-        start_discovery(view.messages.clone());
-        view.discovering = true;
-        let auto_discovery = view.messages.clone();
-        std::thread::Builder::new()
-            .name("hive-discovery-auto".into())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(5));
-                if auto_discovery
-                    .unbounded_send(UiMessage::RefreshDiscovery)
-                    .is_err()
-                {
-                    break;
-                }
-            })
-            .ok();
+        if !view.model.agent_enabled {
+            view.start_controller_presence();
+        }
+        start_local_sink_probe(view.messages.clone(), view.local_agent_mode.clone());
         view
     }
 
-    fn is_local_device(&self, device: &DiscoveredDevice, cx: &Context<Self>) -> bool {
-        let local_address = local_agent_address(&self.agent_listen, self.model.agent_port);
-        let local_name = self.agent_name.read(cx).value().trim().to_owned();
-        device_is_local(&device.address, &device.name, &local_address, &local_name)
+    fn set_agent_enabled(&mut self, enabled: bool) {
+        self.model.agent_enabled = enabled;
+        self.local_agent_mode.store(enabled, Ordering::SeqCst);
+        if enabled {
+            self.online_controllers = 0;
+        }
+    }
+
+    fn start_controller_presence(&mut self) {
+        if self.model.agent_enabled || self.controller_presence.is_some() {
+            return;
+        }
+        let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let messages = self.messages.clone();
+        let event_messages = messages.clone();
+        let local_reply = controller_presence_reply();
+        let thread = match std::thread::Builder::new()
+            .name("hive-controller-presence".into())
+            .spawn(move || {
+                let result = (|| -> Result<(), String> {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| format!("build presence runtime: {error}"))?;
+                    let bind = "0.0.0.0:47812"
+                        .parse()
+                        .map_err(|error| format!("parse presence bind address: {error}"))?;
+                    runtime
+                        .block_on(run_controller_presence(
+                            bind,
+                            local_reply,
+                            DEFAULT_DISCOVERY_PORT,
+                            move |event| {
+                                let _ = event_messages.unbounded_send(UiMessage::Presence(event));
+                            },
+                            command_rx,
+                        ))
+                        .map_err(|error| error.to_string())
+                })();
+                if let Err(error) = result {
+                    let _ = messages.unbounded_send(UiMessage::PresenceFailed(error));
+                }
+            }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                startup_event(
+                    "error",
+                    "presence",
+                    &format!("spawn controller presence thread failed: {error}"),
+                );
+                return;
+            }
+        };
+        self.controller_presence = Some(ControllerPresenceSession {
+            commands: command_tx,
+            thread: Some(thread),
+        });
+    }
+
+    fn stop_controller_presence(&mut self) {
+        let Some(mut session) = self.controller_presence.take() else {
+            return;
+        };
+        let _ = session.commands.send(ControllerCommand::Shutdown);
+        if let Some(thread) = session.thread.take() {
+            if thread.join().is_err() {
+                startup_event("warn", "presence", "controller presence thread panicked");
+            }
+        }
+        self.discovering = false;
+    }
+
+    fn request_controller_reconcile(&mut self, cx: &mut Context<Self>) {
+        if self.model.agent_enabled || self.discovering {
+            return;
+        }
+        if self.controller_presence.is_none() {
+            self.start_controller_presence();
+        }
+        if let Some(session) = &self.controller_presence {
+            if session
+                .commands
+                .send(ControllerCommand::ReconcileNow)
+                .is_ok()
+            {
+                self.discovering = true;
+                self.launch_notice = Some("正在搜索局域网设备…".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn discovery_summary(&self) -> String {
+        if self.discovered.is_empty() {
+            "未发现远程被控端；请确认对方已开启被控并放行防火墙".into()
+        } else if self.online_controllers > 0 {
+            format!(
+                "发现 {} 台在线被控端 · {} 台控制端在线",
+                self.discovered.len(),
+                self.online_controllers
+            )
+        } else {
+            format!("发现 {} 台在线被控端", self.discovered.len())
+        }
     }
 
     fn on_message(&mut self, message: UiMessage, window: &mut Window, cx: &mut Context<Self>) {
@@ -735,42 +851,134 @@ impl MainView {
                 .is_some_and(|agent| !agent.running())
         {
             self.local_agent = None;
-            self.model.agent_enabled = false;
-            self.model.agent_sink = "本机 Agent 已退出".into();
-            self.alert_notice = Some("本机被控进程已退出；如需继续被控，请重新开启。".into());
+            self.set_agent_enabled(false);
+            self.model.agent_sink = "控制端模式（本机被控已退出）".into();
+            self.alert_notice = Some("本机被控进程已退出；已切回控制端模式。".into());
             self.model.status_message = "本机被控进程已退出".into();
+            self.start_controller_presence();
+        }
+        if self.model.agent_enabled && !matches!(&message, UiMessage::LocalSinkStatus(_)) {
+            return;
         }
         match message {
-            UiMessage::Discovery(Ok(mut devices)) => {
-                self.discovering = false;
-                devices.retain(|device| !self.is_local_device(device, cx));
-                devices.sort_by_key(|device| device.name.to_lowercase());
-                startup_event(
-                    "info",
-                    "discovery",
-                    &format!("LAN discovery found {} remote device(s)", devices.len()),
-                );
-                self.launch_notice = Some(if devices.is_empty() {
-                    "未发现远程被控端；请确认对方已开启被控并放行防火墙".into()
-                } else {
-                    format!("发现 {} 台在线被控端", devices.len())
-                });
+            UiMessage::Presence(PresenceEvent::Snapshot(snapshot)) => {
+                let PresenceSnapshot {
+                    agents,
+                    controllers,
+                } = snapshot;
+                let previous_ids: HashSet<Uuid> = self
+                    .discovered
+                    .iter()
+                    .map(|device| device.agent_id)
+                    .collect();
+                let previous_controllers = self.online_controllers;
+                self.online_controllers = controllers.len();
+                let devices: Vec<DiscoveredDevice> = agents
+                    .into_iter()
+                    .map(|agent| DiscoveredDevice {
+                        agent_id: agent.reply.agent_id,
+                        address: format!("{}:{}", agent.address.ip(), agent.reply.tcp_port),
+                        name: agent.reply.name,
+                        displays: agent.reply.displays,
+                        sink_status: agent.reply.sink_status,
+                    })
+                    .collect();
+                let current_ids: HashSet<Uuid> =
+                    devices.iter().map(|device| device.agent_id).collect();
                 self.sync_discovered_devices(devices, window, cx);
-                self.update_local_sink(cx);
+                if previous_ids != current_ids || previous_controllers != self.online_controllers {
+                    startup_event(
+                        "info",
+                        "discovery",
+                        &format!(
+                            "LAN presence snapshot: {} agent(s), {} controller(s)",
+                            self.discovered.len(),
+                            self.online_controllers
+                        ),
+                    );
+                    if !self.discovering {
+                        self.launch_notice = Some(self.discovery_summary());
+                    }
+                }
             }
-            UiMessage::Discovery(Err(error)) => {
+            UiMessage::Presence(PresenceEvent::ReconcileStarted) => {
+                self.discovering = true;
+                self.launch_notice = Some("正在搜索局域网设备…".into());
+            }
+            UiMessage::Presence(PresenceEvent::ReconcileFinished(result)) => {
                 self.discovering = false;
+                match result {
+                    Ok(()) => {
+                        if self
+                            .alert_notice
+                            .as_deref()
+                            .is_some_and(|notice| notice.starts_with("局域网发现"))
+                        {
+                            self.alert_notice = None;
+                        }
+                        self.launch_notice = Some(self.discovery_summary());
+                    }
+                    Err(error) => {
+                        startup_event(
+                            "warn",
+                            "discovery",
+                            &format!("LAN discovery reconciliation failed: {error}"),
+                        );
+                        self.launch_notice = Some(format!("局域网对账失败：{error}"));
+                    }
+                }
+            }
+            UiMessage::PresenceFailed(error) => {
                 startup_event(
                     "warn",
                     "discovery",
-                    &format!("LAN discovery failed: {error}"),
+                    &format!("LAN presence listener failed: {error}"),
                 );
-                self.launch_notice = Some(format!("局域网发现失败：{error}"));
+                if let Some(mut session) = self.controller_presence.take() {
+                    if let Some(thread) = session.thread.take() {
+                        let _ = thread.join();
+                    }
+                }
+                self.discovering = false;
+                self.launch_notice = Some(format!("局域网发现暂不可用：{error}，稍后重试"));
+                if !self.model.agent_enabled {
+                    let messages = self.messages.clone();
+                    std::thread::Builder::new()
+                        .name("hive-presence-retry".into())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_secs(2));
+                            let _ = messages.unbounded_send(UiMessage::RetryControllerPresence);
+                        })
+                        .ok();
+                }
             }
-            UiMessage::RefreshDiscovery => {
-                if !self.discovering {
-                    self.discovering = true;
-                    start_discovery(self.messages.clone());
+            UiMessage::RetryControllerPresence => {
+                if !self.model.agent_enabled && self.controller_presence.is_none() {
+                    self.start_controller_presence();
+                }
+            }
+            UiMessage::LocalSinkStatus(result) => {
+                if self.model.agent_enabled {
+                    match result {
+                        Ok(snapshot) => {
+                            self.online_controllers = snapshot.online_controllers;
+                            self.model.agent_sink = match snapshot.device {
+                                Some(device) => device
+                                    .sink_status
+                                    .as_ref()
+                                    .map(format_sink_status)
+                                    .unwrap_or_else(|| "已上线，等待上报 Sink 状态".into()),
+                                None => "等待本机 Agent 上线并上报 Sink 状态".into(),
+                            };
+                        }
+                        Err(error) => {
+                            startup_event(
+                                "warn",
+                                "local_agent",
+                                &format!("local Agent probe failed: {error}"),
+                            );
+                        }
+                    }
                 }
             }
             UiMessage::VerifyDone(result) => {
@@ -894,32 +1102,8 @@ impl MainView {
         self.discovered = devices;
     }
 
-    fn update_local_sink(&mut self, cx: &Context<Self>) {
-        let local_address = local_agent_address(&self.agent_listen, self.model.agent_port);
-        let local_name = self.agent_name.read(cx).value().trim().to_owned();
-        let local = self.discovered.iter().find(|device| {
-            normalize_agent_address(&device.address) == local_address
-                || (!local_name.is_empty() && device.name.eq_ignore_ascii_case(&local_name))
-        });
-        self.model.agent_sink = match (self.model.agent_enabled, local) {
-            (true, Some(device)) => device
-                .sink_status
-                .as_ref()
-                .map(format_sink_status)
-                .unwrap_or_else(|| "已上线，等待上报 Sink 状态".into()),
-            (true, None) => "等待本机 Agent 上线并上报 Sink 状态".into(),
-            (false, _) => "允许被控已关闭".into(),
-        };
-    }
-
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        if self.discovering {
-            return;
-        }
-        self.discovering = true;
-        self.launch_notice = Some("正在搜索局域网设备…".into());
-        start_discovery(self.messages.clone());
-        cx.notify();
+        self.request_controller_reconcile(cx);
     }
 
     fn device_password(&self, agent_id: Uuid, cx: &Context<Self>) -> String {
@@ -935,6 +1119,9 @@ impl MainView {
         open_console: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.model.agent_enabled {
+            return;
+        }
         let password = self.device_password(device.agent_id, cx);
         self.device_auth
             .insert(device.agent_id, DeviceAuthState::Verifying);
@@ -997,6 +1184,9 @@ impl MainView {
         password: String,
         cx: &mut Context<Self>,
     ) {
+        if self.model.agent_enabled {
+            return;
+        }
         if self.console_running {
             self.alert_notice = Some("同一时间只允许一个控制/工作台窗口，请先关闭当前窗口".into());
             self.launch_notice = None;
@@ -1013,6 +1203,9 @@ impl MainView {
     }
 
     fn spawn_console(&mut self, launch: ConsoleLaunch, kind: ConsoleKind, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         self.console_running = true;
         self.console_kind = Some(kind);
         self.launch_notice = Some(format!("正在打开 {}…", launch.title));
@@ -1029,6 +1222,12 @@ impl MainView {
     }
 
     fn apply_agent_settings(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled && self.console_running {
+            self.alert_notice = Some("请先关闭当前控制/工作台窗口，再开启本机被控".into());
+            self.launch_notice = None;
+            cx.notify();
+            return;
+        }
         let name = self.agent_name.read(cx).value().trim().to_owned();
         let name = if name.is_empty() {
             default_machine_name()
@@ -1060,7 +1259,11 @@ impl MainView {
         }
         match save_result {
             Ok(SaveOutcome::Applied) if enabled => {
-                self.model.agent_enabled = true;
+                // Release UDP 47812 and announce the Controller's departure
+                // before the Agent worker starts and takes over the socket.
+                self.stop_controller_presence();
+                self.set_agent_enabled(true);
+                self.model.page = Page::Control;
                 self.model.agent_port = listen_port(&update.listen);
                 if self.service_managed {
                     self.stop_local_agent();
@@ -1083,9 +1286,10 @@ impl MainView {
                                 "agent",
                                 &format!("portable local Agent start failed: {error:#}"),
                             );
-                            self.model.agent_enabled = false;
-                            self.model.agent_sink = "允许被控已关闭".into();
+                            self.set_agent_enabled(false);
+                            self.model.agent_sink = "控制端模式（本机被控配置已禁用）".into();
                             self.alert_notice = Some(format!("启动本机被控失败：{error:#}"));
+                            self.start_controller_presence();
                         }
                     }
                 }
@@ -1099,22 +1303,30 @@ impl MainView {
             }
             Ok(SaveOutcome::Applied) => {
                 self.stop_local_agent();
-                self.model.agent_enabled = false;
-                self.model.agent_sink = "允许被控已关闭".into();
-                self.launch_notice = Some("已关闭允许被控".into());
+                self.set_agent_enabled(false);
+                self.model.agent_sink = "控制端模式（本机被控配置已禁用）".into();
+                self.launch_notice = Some("已关闭被控并切换到控制端模式".into());
                 self.alert_notice = None;
+                self.start_controller_presence();
             }
             Ok(SaveOutcome::ElevationRequested) => {
-                self.model.agent_enabled = enabled;
+                if enabled {
+                    self.stop_controller_presence();
+                    self.model.page = Page::Control;
+                }
+                self.set_agent_enabled(enabled);
                 self.model.agent_sink = if enabled {
                     "等待管理员写入被控配置".into()
                 } else {
-                    "允许被控已关闭".into()
+                    "控制端模式（本机被控配置已禁用）".into()
                 };
                 self.launch_notice = Some("已请求管理员权限，请在 UAC 提示中确认".into());
+                if !enabled {
+                    self.start_controller_presence();
+                }
             }
             Err(error) => {
-                self.model.agent_enabled = previous_enabled;
+                self.set_agent_enabled(previous_enabled);
                 self.alert_notice = Some(format!("保存本机被控配置失败：{error:#}"));
             }
         }
@@ -1129,6 +1341,9 @@ impl MainView {
     }
 
     fn select_workspace(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         self.workspaces.active = Some(id);
         self.workspaces.save();
         if let Some(workspace) = self.workspaces.get(id) {
@@ -1147,6 +1362,9 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.model.agent_enabled {
+            return;
+        }
         let id = self.workspaces.create(template);
         self.workspaces.save();
         if let Some(workspace) = self.workspaces.get(id) {
@@ -1159,6 +1377,9 @@ impl MainView {
     }
 
     fn rename_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         let Some(id) = self.workspaces.active else {
             return;
         };
@@ -1178,6 +1399,9 @@ impl MainView {
     }
 
     fn delete_active_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         let Some(id) = self.workspaces.active else {
             return;
         };
@@ -1198,6 +1422,9 @@ impl MainView {
     }
 
     fn apply_selected_template(&mut self, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         let Some(id) = self.workspaces.active else {
             return;
         };
@@ -1211,6 +1438,9 @@ impl MainView {
     }
 
     fn assign_device_to_slot(&mut self, slot: usize, agent_id: Uuid, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         startup_event(
             "info",
             "workbench",
@@ -1239,6 +1469,9 @@ impl MainView {
     }
 
     fn clear_workspace_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         let Some(id) = self.workspaces.active else {
             return;
         };
@@ -1254,7 +1487,7 @@ impl MainView {
         to: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.workspaces.active != Some(workspace_id) {
+        if self.model.agent_enabled || self.workspaces.active != Some(workspace_id) {
             return;
         }
         self.workspaces.swap_slots(workspace_id, from, to);
@@ -1263,6 +1496,9 @@ impl MainView {
     }
 
     fn launch_workspace(&mut self, workspace_id: Uuid, cx: &mut Context<Self>) {
+        if self.model.agent_enabled {
+            return;
+        }
         if self.console_running {
             self.alert_notice = Some("同一时间只允许一个控制/工作台窗口，请先关闭当前窗口".into());
             cx.notify();
@@ -1350,6 +1586,9 @@ impl MainView {
         results: Vec<VerifiedDeviceResult>,
         cx: &mut Context<Self>,
     ) {
+        if self.model.agent_enabled {
+            return;
+        }
         let mut failures = Vec::new();
         for result in &results {
             let state = self.apply_verification(result);
@@ -1558,31 +1797,41 @@ impl MainView {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.model.page;
         let theme = cx.theme().clone();
-        let nav = |id: &'static str, icon: IconName, target: Page, cx: &mut Context<Self>| {
-            let selected = page == target;
+        let nav = |id: &'static str,
+                   icon: IconName,
+                   target: Page,
+                   enabled: bool,
+                   cx: &mut Context<Self>| {
+            let selected = enabled && page == target;
             h_flex()
                 .id(id)
                 .h(px(32.))
                 .px_2()
                 .gap_2()
                 .rounded(px(6.))
-                .cursor_pointer()
                 .text_color(if selected {
                     theme.foreground
                 } else {
                     theme.muted_foreground
                 })
+                .when(enabled, |element| element.cursor_pointer())
                 .when(selected, |element| element.bg(theme.sidebar_accent))
-                .when(!selected, |element| {
+                .when(enabled && !selected, |element| {
                     element.hover(|style| style.bg(theme.accent).text_color(theme.foreground))
                 })
                 .child(Icon::new(icon).small())
                 .child(page_name(target))
+                .when(!enabled, |element| {
+                    element.child(div().ml_auto().text_xs().child("被控时禁用"))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.model.page = target;
-                    cx.notify();
+                    if enabled {
+                        this.model.page = target;
+                        cx.notify();
+                    }
                 }))
         };
+        let controller_mode = !self.model.agent_enabled;
 
         v_flex()
             .w(px(SIDEBAR_W))
@@ -1593,10 +1842,28 @@ impl MainView {
             .border_color(theme.sidebar_border)
             .p_2()
             .gap_1()
-            .child(nav("nav-control", IconName::Monitor, Page::Control, cx))
-            .child(nav("nav-groups", IconName::Users, Page::Groups, cx))
-            .child(nav("nav-settings", IconName::Settings, Page::Settings, cx))
-            .child(nav("nav-about", IconName::Info, Page::About, cx))
+            .child(nav(
+                "nav-control",
+                IconName::Monitor,
+                Page::Control,
+                true,
+                cx,
+            ))
+            .child(nav(
+                "nav-groups",
+                IconName::Users,
+                Page::Groups,
+                controller_mode,
+                cx,
+            ))
+            .child(nav(
+                "nav-settings",
+                IconName::Settings,
+                Page::Settings,
+                true,
+                cx,
+            ))
+            .child(nav("nav-about", IconName::Info, Page::About, true, cx))
             .child(div().flex_1())
             .child(
                 div()
@@ -1643,6 +1910,8 @@ impl MainView {
         let discovering = self.discovering;
         let devices = self.discovered.clone();
         let console_running = self.console_running;
+        let agent_fields_disabled = !agent_enabled;
+        let online_controllers = self.online_controllers;
 
         let toggle = if agent_enabled {
             Button::new("agent-toggle").danger().label("关闭被控")
@@ -1739,7 +2008,7 @@ impl MainView {
                     Input::new(&password_input)
                         .w(px(190.))
                         .mask_toggle()
-                        .disabled(verifying),
+                        .disabled(agent_enabled || verifying),
                 );
             }
             row = row.child(
@@ -1751,7 +2020,7 @@ impl MainView {
                             .small()
                             .ghost()
                             .label(verify_label)
-                            .disabled(verifying)
+                            .disabled(agent_enabled || verifying)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_verify_device(verify_device.clone(), false, cx);
                             })),
@@ -1765,7 +2034,7 @@ impl MainView {
                             } else {
                                 "连接"
                             })
-                            .disabled(verifying)
+                            .disabled(agent_enabled || verifying)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_verify_device(connect_device.clone(), true, cx);
                             })),
@@ -1773,6 +2042,32 @@ impl MainView {
             );
             device_rows.push(row.into_any_element());
         }
+
+        let device_panel: AnyElement = if agent_enabled {
+            group(&theme)
+                .p_6()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("被控模式下已禁用局域网搜索与连接。已保存的设备密码、认证记录和工作台配置保持不变。"),
+                )
+                .into_any_element()
+        } else {
+            group(&theme)
+                .overflow_hidden()
+                .when(device_rows.is_empty(), |element| {
+                    element.child(
+                        div()
+                            .p_6()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("尚未发现可被控设备。请确认对方已开启被控并放行防火墙端口。"),
+                    )
+                })
+                .children(device_rows)
+                .into_any_element()
+        };
 
         let mut root = v_flex().size_full().overflow_y_scrollbar().child(
             v_flex()
@@ -1783,7 +2078,11 @@ impl MainView {
                 .gap_4()
                 .child(page_heading(
                     "控制中心",
-                    "本机被控设置与局域网可被控设备；认证成功的设备可在「工作台」拖拽编排",
+                    if agent_enabled {
+                        "被控端模式：本机被控可用，控制端专属功能已禁用且配置保留"
+                    } else {
+                        "控制端模式：发现并连接局域网被控端；本机被控配置保留但已禁用"
+                    },
                     &theme,
                 )),
         );
@@ -1827,9 +2126,9 @@ impl MainView {
                                                 .text_sm()
                                                 .text_color(theme.muted_foreground)
                                                 .child(if agent_enabled {
-                                                    "已开启。局域网中的其他 HiveControl 可发现并连接本机。"
+                                                    "已开启。启动、状态变化、定时心跳和关闭时都会向局域网广播本机状态。"
                                                 } else {
-                                                    "关闭时不会监听控制端口，也不会被局域网主控发现。"
+                                                    "当前为控制端模式。下方被控配置保留但已禁用；点击「开启被控」可切换。"
                                                 }),
                                         ),
                                 )
@@ -1846,7 +2145,11 @@ impl MainView {
                                         .flex_1()
                                         .gap_1()
                                         .child(field_label("本机名称", &theme))
-                                        .child(Input::new(&self.agent_name).w_full()),
+                                        .child(
+                                            Input::new(&self.agent_name)
+                                                .w_full()
+                                                .disabled(agent_fields_disabled),
+                                        ),
                                 )
                                 .child(
                                     v_flex()
@@ -1856,13 +2159,15 @@ impl MainView {
                                         .child(
                                             Input::new(&self.agent_password)
                                                 .w_full()
-                                                .mask_toggle(),
+                                                .mask_toggle()
+                                                .disabled(agent_fields_disabled),
                                         ),
                                 )
                                 .child(
                                     Button::new("save-agent")
                                         .primary()
-                                        .label("保存设置")
+                                        .label(if agent_enabled { "保存设置" } else { "被控已禁用" })
+                                        .disabled(agent_fields_disabled)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.apply_agent_settings(this.model.agent_enabled, cx);
                                         })),
@@ -1883,7 +2188,21 @@ impl MainView {
                                 )
                                 .child("· 密码留空表示无密码"),
                         )
-                        .child(info_row("当前状态", &agent_sink, &theme)),
+                        .child(info_row("当前状态", &agent_sink, &theme))
+                        .when(agent_enabled, |element| {
+                            element
+                                .child(info_row(
+                                    "在线控制端（只读）",
+                                    &format!("{online_controllers} 台"),
+                                    &theme,
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("被控端只统计在线控制端数量，不接收设备清单，也不执行局域网搜索。"),
+                                )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -1902,34 +2221,31 @@ impl MainView {
                                     div()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child("设备名称由被控端自己设置；输入密码验证成功后标记为可用"),
+                                        .child(if agent_enabled {
+                                            "被控端模式不搜索其他电脑；此功能区已禁用，已有数据不会清空"
+                                        } else {
+                                            "设备名称由被控端自己设置；输入密码验证成功后标记为可用"
+                                        }),
                                 ),
                         )
                         .child(
                             Button::new("discover-agents")
                                 .small()
                                 .ghost()
-                                .label(if discovering { "搜索中…" } else { "刷新发现" })
-                                .disabled(discovering)
+                                .label(if agent_enabled {
+                                    "已禁用"
+                                } else if discovering {
+                                    "搜索中…"
+                                } else {
+                                    "刷新发现"
+                                })
+                                .disabled(agent_enabled || discovering)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.refresh_devices(cx);
                                 })),
                         ),
                 )
-                .child(
-                    group(&theme)
-                        .overflow_hidden()
-                        .when(device_rows.is_empty(), |element| {
-                            element.child(
-                                div()
-                                    .p_6()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("尚未发现可被控设备。请确认对方已开启被控并放行防火墙端口。"),
-                            )
-                        })
-                        .children(device_rows),
-                )
+                .child(device_panel)
                 .when_some(self.launch_notice.clone(), |element, notice| {
                     element.child(
                         div()
@@ -2657,6 +2973,7 @@ impl MainView {
 
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
+        let controller_enabled = !self.model.agent_enabled;
         v_flex()
             .size_full()
             .overflow_y_scrollbar()
@@ -2667,12 +2984,30 @@ impl MainView {
                     .mx_auto()
                     .p_6()
                     .gap_4()
-                    .child(page_heading("设置", "视频档位、热键和保存位置", &theme))
+                    .child(page_heading(
+                        "设置",
+                        if controller_enabled {
+                            "视频档位、热键和保存位置"
+                        } else {
+                            "被控端模式：控制端专属设置已禁用，原配置保留"
+                        },
+                        &theme,
+                    ))
+                    .when(!controller_enabled, |element| {
+                        element.child(
+                            group(&theme).p_3().child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("当前为被控端。视频档位与热键仅用于控制端，现已置灰禁用；切回控制端模式后恢复生效。"),
+                            ),
+                        )
+                    })
                     .child(
                         group(&theme)
                             .p_4()
                             .gap_3()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("默认视频档位"))
+                            .child(div().font_weight(FontWeight::MEDIUM).child("默认视频档位（控制端）"))
                             .child(info_row(
                                 "1 路 / 放大",
                                 "自动：1080p · 30 fps · 3 Mbit/s 上限",
@@ -2693,7 +3028,7 @@ impl MainView {
                         group(&theme)
                             .p_4()
                             .gap_3()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("默认热键"))
+                            .child(div().font_weight(FontWeight::MEDIUM).child("默认热键（控制端）"))
                             .child(info_row("模式", "Ctrl+Alt+Shift+1 / 2 / 3 / 4", &theme))
                             .child(info_row(
                                 "暂停与释放",
@@ -2720,7 +3055,12 @@ impl MainView {
                                         Button::new("edit-hotkeys")
                                             .small()
                                             .ghost()
-                                            .label("编辑热键配置")
+                                            .label(if controller_enabled {
+                                                "编辑热键配置"
+                                            } else {
+                                                "被控模式下已禁用"
+                                            })
+                                            .disabled(!controller_enabled)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 match hive_input::ensure_hotkey_config() {
                                                     Ok(path) => {
@@ -2839,19 +3179,23 @@ impl MainView {
         } else {
             theme.muted_foreground
         };
-        let console_text = match &self.console_kind {
-            Some(ConsoleKind::Single(id)) => self
-                .discovered
-                .iter()
-                .find(|device| device.agent_id == *id)
-                .map(|device| format!("单屏控制：{}", device.name))
-                .unwrap_or_else(|| "单屏控制中".into()),
-            Some(ConsoleKind::Workspace(id)) => self
-                .workspaces
-                .get(*id)
-                .map(|workspace| format!("工作台：{}", workspace.name))
-                .unwrap_or_else(|| "工作台运行中".into()),
-            None => "控制窗口未打开".into(),
+        let console_text = if self.model.agent_enabled {
+            "被控端模式：控制端功能已禁用".into()
+        } else {
+            match &self.console_kind {
+                Some(ConsoleKind::Single(id)) => self
+                    .discovered
+                    .iter()
+                    .find(|device| device.agent_id == *id)
+                    .map(|device| format!("单屏控制：{}", device.name))
+                    .unwrap_or_else(|| "单屏控制中".into()),
+                Some(ConsoleKind::Workspace(id)) => self
+                    .workspaces
+                    .get(*id)
+                    .map(|workspace| format!("工作台：{}", workspace.name))
+                    .unwrap_or_else(|| "工作台运行中".into()),
+                None => "控制窗口未打开".into(),
+            }
         };
         h_flex()
             .h(px(28.))
@@ -2882,19 +3226,24 @@ impl MainView {
                         })),
                 )
             })
-            .child(format!(
-                "发现 {} 台{}",
-                self.discovered.len(),
-                if self.discovering {
-                    " · 搜索中"
-                } else {
-                    ""
-                }
-            ))
+            .child(if self.model.agent_enabled {
+                "被控端在线状态广播已启用".to_owned()
+            } else {
+                format!(
+                    "发现 {} 台{} · 在线控制端 {} 台",
+                    self.discovered.len(),
+                    if self.discovering {
+                        " · 搜索中"
+                    } else {
+                        ""
+                    },
+                    self.online_controllers + 1
+                )
+            })
             .child(if self.model.agent_enabled {
                 "允许被控"
             } else {
-                "被控未开启"
+                "控制端模式"
             })
             .child(div().flex_1())
             .child(
@@ -2905,12 +3254,21 @@ impl MainView {
     }
 }
 
+impl Drop for MainView {
+    fn drop(&mut self) {
+        // Controller mode sends three best-effort Bye datagrams and joins the
+        // short-lived runtime before the window disappears.
+        self.stop_controller_presence();
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let page = self.model.page;
         let content = match page {
             Page::Control => self.control_page(cx),
+            Page::Groups if self.model.agent_enabled => self.control_page(cx),
             Page::Groups => self.groups_page(cx),
             Page::Settings => self.settings_page(cx),
             Page::About => self.about_page(cx),
@@ -3058,40 +3416,76 @@ fn format_sink_status(status: &SinkStatus) -> String {
     summary
 }
 
-fn start_discovery(sender: futures_mpsc::UnboundedSender<UiMessage>) {
+fn controller_presence_reply() -> DiscoveryReply {
+    DiscoveryReply {
+        version: DISCOVERY_VERSION,
+        agent_id: hive_service::config::stable_machine_id(),
+        tcp_port: 0,
+        media_port: 0,
+        name: default_machine_name(),
+        displays: Vec::new(),
+        agent_enabled: false,
+        sink_status: None,
+    }
+}
+
+/// Agent mode cannot bind UDP 47812 (the worker owns it), so local Sink status
+/// is read with a loopback-only Query. Passing an explicit loopback bind keeps
+/// `discover_once` from opening any LAN broadcast sockets.
+fn start_local_sink_probe(
+    sender: futures_mpsc::UnboundedSender<UiMessage>,
+    enabled: Arc<AtomicBool>,
+) {
     std::thread::Builder::new()
-        .name("hive-discovery-ui".into())
-        .spawn(move || {
-            let result = (|| -> Result<Vec<DiscoveredDevice>, String> {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| format!("build discovery runtime: {error}"))?;
-                let targets = default_ipv4_targets(DEFAULT_DISCOVERY_PORT);
-                let found = runtime
-                    .block_on(discover_once(
-                        "0.0.0.0:0"
-                            .parse()
-                            .map_err(|error| format!("bind discovery socket: {error}"))?,
-                        &targets,
-                        Duration::from_millis(900),
-                    ))
-                    .map_err(|error| format!("{error}"))?;
-                Ok(found
-                    .into_iter()
-                    .filter(|agent| agent.reply.agent_enabled)
-                    .map(|agent| DiscoveredDevice {
-                        agent_id: agent.reply.agent_id,
-                        address: format!("{}:{}", agent.address.ip(), agent.reply.tcp_port),
-                        name: agent.reply.name,
-                        displays: agent.reply.displays,
-                        sink_status: agent.reply.sink_status,
-                    })
-                    .collect())
-            })();
-            let _ = sender.unbounded_send(UiMessage::Discovery(result));
+        .name("hive-local-sink-probe".into())
+        .spawn(move || loop {
+            if enabled.load(Ordering::SeqCst) {
+                let result = probe_local_sink();
+                if sender
+                    .unbounded_send(UiMessage::LocalSinkStatus(result))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
         })
         .ok();
+}
+
+fn probe_local_sink() -> Result<LocalSinkSnapshot, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("build local probe runtime: {error}"))?;
+    let target = std::net::SocketAddr::from(([127, 0, 0, 1], DEFAULT_DISCOVERY_PORT));
+    let found = runtime
+        .block_on(discover_once(
+            "127.0.0.1:0"
+                .parse()
+                .map_err(|error| format!("bind loopback discovery socket: {error}"))?,
+            &[target],
+            Duration::from_millis(250),
+        ))
+        .map_err(|error| error.to_string())?;
+    let device = found
+        .into_iter()
+        .find(|agent| agent.reply.agent_enabled)
+        .map(|agent| DiscoveredDevice {
+            agent_id: agent.reply.agent_id,
+            address: format!("{}:{}", agent.address.ip(), agent.reply.tcp_port),
+            name: agent.reply.name,
+            displays: agent.reply.displays,
+            sink_status: agent.reply.sink_status,
+        });
+    let online_controllers = hive_service::config::read_presence_status()
+        .filter(|status| status.enabled && status.is_fresh(10_000))
+        .map(|status| status.controllers)
+        .unwrap_or(0);
+    Ok(LocalSinkSnapshot {
+        device,
+        online_controllers,
+    })
 }
 
 async fn verify_credentials_async(address: &str, password: &str) -> VerifyOutcome {

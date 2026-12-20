@@ -3,6 +3,7 @@
 pub mod client;
 pub mod discovery;
 pub mod host;
+pub mod presence;
 pub mod server;
 
 use std::io;

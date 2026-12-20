@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Changed
+
+- Replace the five-second all-role LAN discovery refresh with jittered
+  event-driven Announce/Bye presence. Agents and Controllers broadcast on
+  startup, role/state changes, graceful shutdown and a 24-36 second heartbeat;
+  Controllers only run the full Query/Reply reconciliation on startup, manual
+  refresh, interface changes and a 4-6 minute fallback, with unicast
+  confirmation before marking an announced peer offline.
+- Separate controlled and controller modes in the UI. Controlled mode disables
+  Controller-only discovery, verification/connection and workbench actions and
+  shows a read-only online Controller count; Controller mode disables the local
+  Agent configuration controls. Existing passwords, hosts, workspaces and
+  Agent settings are preserved when switching roles.
+- Keep legacy Query/Reply compatibility under the existing discovery version
+  while adding independently versioned presence packet types and sequence/boot
+  ordering for delayed or reordered UDP datagrams.
+
 ### Fixed
 
 - Preserve the expected video frame id while waiting through the normal gap

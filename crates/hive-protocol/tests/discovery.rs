@@ -1,6 +1,7 @@
 use hive_protocol::discovery::{
-    decode_reply, decode_request, encode_reply, encode_request, AdvertisedDisplay, DiscoveryReply,
-    DISCOVERY_VERSION, D_REPLY, D_REQUEST,
+    decode_announce, decode_bye, decode_reply, decode_request, encode_announce, encode_bye,
+    encode_reply, encode_request, AdvertisedDisplay, DiscoveryReply, PresenceMessage, PresenceRole,
+    DISCOVERY_VERSION, D_ANNOUNCE, D_BYE, D_REPLY, D_REQUEST, PRESENCE_VERSION,
 };
 use hive_protocol::sink::{SinkKind, SinkSelection, SinkStatus};
 use hive_protocol::NO_UDP_MAGIC;
@@ -68,4 +69,77 @@ fn discovery_packets_reject_wrong_magic_type_and_trailing_bytes() {
     let mut extra = encode_reply(&reply).unwrap();
     extra.push(1);
     assert!(decode_reply(&extra).is_err());
+}
+
+fn agent_reply() -> DiscoveryReply {
+    DiscoveryReply {
+        version: DISCOVERY_VERSION,
+        agent_id: Uuid::from_u128(0x2222),
+        tcp_port: 47810,
+        media_port: 47811,
+        name: "LAB-AGENT".into(),
+        displays: vec![],
+        agent_enabled: true,
+        sink_status: None,
+    }
+}
+
+#[test]
+fn presence_announcement_round_trips_role_boot_sequence_and_reply() {
+    let message = PresenceMessage {
+        role: PresenceRole::Agent,
+        boot_id: Uuid::from_u128(0x3333),
+        seq: 42,
+        reply: agent_reply(),
+    };
+    let bytes = encode_announce(&message).unwrap();
+    assert_eq!(&bytes[0..2], &NO_UDP_MAGIC.to_le_bytes());
+    assert_eq!(bytes[2], D_ANNOUNCE);
+    assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), PRESENCE_VERSION);
+    assert_eq!(decode_announce(&bytes).unwrap(), message);
+}
+
+#[test]
+fn presence_goodbye_round_trips_controller_identity() {
+    let message = PresenceMessage {
+        role: PresenceRole::Controller,
+        boot_id: Uuid::from_u128(0x4444),
+        seq: 7,
+        reply: DiscoveryReply {
+            version: DISCOVERY_VERSION,
+            agent_id: Uuid::from_u128(0x5555),
+            tcp_port: 0,
+            media_port: 0,
+            name: "LAB-CONTROLLER".into(),
+            displays: vec![],
+            agent_enabled: false,
+            sink_status: None,
+        },
+    };
+    let bytes = encode_bye(&message).unwrap();
+    assert_eq!(bytes[2], D_BYE);
+    assert_eq!(decode_bye(&bytes).unwrap(), message);
+}
+
+#[test]
+fn presence_packets_reject_wrong_type_version_role_and_truncation() {
+    let message = PresenceMessage {
+        role: PresenceRole::Controller,
+        boot_id: Uuid::from_u128(0x3333),
+        seq: 9,
+        reply: agent_reply(),
+    };
+    let announce = encode_announce(&message).unwrap();
+    assert!(decode_bye(&announce).is_err());
+
+    let mut wrong_version = announce.clone();
+    wrong_version[8] = wrong_version[8].wrapping_add(1);
+    assert!(decode_announce(&wrong_version).is_err());
+
+    let mut wrong_role = announce.clone();
+    wrong_role[10] = 99;
+    assert!(decode_announce(&wrong_role).is_err());
+
+    assert!(decode_announce(&announce[..announce.len() - 1]).is_err());
+    assert!(decode_announce(&announce[..12]).is_err());
 }

@@ -41,9 +41,15 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   instead of presenting every stale frame, and normal mode keeps the local
   cursor overlay out of the encoded video so pointer movement has no
   capture/encode latency.
-- LAN discovery request/reply with TCP/media ports, primary display metadata,
-  Agent-enabled state and a live Sink status snapshot (selection, hardware
-  presence, fallback/fault flags and aggregated error count).
+- Compatibility-preserving LAN discovery: the existing Query/Reply protocol
+  still carries TCP/media ports, primary display metadata, Agent-enabled state
+  and a live Sink status snapshot, while a new event-driven Announce/Bye
+  presence layer (independent packet version, boot id and monotonic sequence)
+  broadcasts startup, role changes, state changes and graceful shutdown.
+  Heartbeats are jittered over 24-36 seconds, stale peers expire after 90
+  seconds with one unicast confirmation, and Controllers reconcile the full
+  list only on startup, manual refresh, interface changes or a jittered
+  4-6 minute fallback (60 seconds while legacy Agents are online).
 - Windows Desktop Duplication capture, D3D11 GPU conversion, Media Foundation
   H.264 encode/decode and D3D11 video rendering. NVENC and Quick Sync currently
   have explicit disabled placeholders; Media Foundation is the active backend.
@@ -60,11 +66,15 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
 - An Agent service supervisor that watches `agent.json`, launches/restarts the
   session worker in the active console session, and transports clipping,
   display-mode rollback and Sink status messages.
-- A GPUI launcher with per-interface IPv4 LAN discovery (three retry rounds,
-  duplicate-interface suppression and five-second auto-refresh), per-host
-  remembered passwords and one-click reconnect from the discovered-device list.
-  The manual IP:port box is removed; the launcher also shows live local Sink
-  status and Agent enable/password controls. The
+- A role-aware GPUI launcher. Controlled mode disables Controller-only
+  discovery, device authentication/connection, workbench navigation and
+  controller-specific settings without clearing their saved configuration, and
+  shows only a read-only online Controller count. Controller mode disables the
+  local Agent configuration controls while preserving their values, receives
+  Announce/Bye presence on UDP 47812 instead of polling the LAN every five
+  seconds, and keeps per-host remembered passwords and one-click reconnect from
+  the discovered-device list. The manual IP:port box is removed; the launcher
+  also shows live local Sink status and Agent enable/password controls. The
   release binary uses the Windows GUI subsystem so launching the UI does not
   open a console window; debug builds keep the console attached for diagnostics.
   The Agent control attempts direct write first and requests elevation through
@@ -103,6 +113,9 @@ against a network attacker.
 - Agent configuration: `%ProgramData%\HiveControl\agent.json`
 - Non-secret Agent status snapshot for the UI:
   `%ProgramData%\HiveControl\agent-status.json`
+- Short-lived local presence handoff for the controlled-mode Controller count:
+  `%LOCALAPPDATA%\HiveControl\presence-status.json` (read-only UI display,
+  ignored after 10 seconds without a refresh)
 - UI startup/diagnostic log:
   `%LOCALAPPDATA%\HiveControl\logs\HiveControl.startup.log`. When that
   directory is not writable it falls back to
