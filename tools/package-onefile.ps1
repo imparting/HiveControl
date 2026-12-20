@@ -44,10 +44,12 @@ try {
     if ($outputDirectory) {
         Copy-Item -LiteralPath $notice -Destination $outputDirectory -Force
     }
+    & (Join-Path $PSScriptRoot 'generate-license-report.ps1') -Root $root -OutputDirectory $outputDirectory -Target $rustTarget
 
     $name = Split-Path -Leaf $destination
+    $reportFiles = @($name, 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.json', 'THIRD_PARTY_LICENSES.md', 'HiveControl.cdx.json')
     Write-HiveControlSha256Sums -OutputDirectory $outputDirectory -FileNames @($name) -ChecksumFile ("$name.sha256")
-    Write-HiveControlReleaseManifest -OutputDirectory $outputDirectory -Version $version -Commit $commit.Commit -Dirty $commit.Dirty -Target $rustTarget -FileNames @($name, 'THIRD_PARTY_NOTICES.md') -ManifestFile 'onefile-manifest.json'
+    Write-HiveControlReleaseManifest -OutputDirectory $outputDirectory -Version $version -Commit $commit.Commit -Dirty $commit.Dirty -Target $rustTarget -FileNames $reportFiles -ManifestFile 'onefile-manifest.json'
 
     $artifact = Get-Item -LiteralPath $destination
     $sizeMiB = $artifact.Length / 1MB

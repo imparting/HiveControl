@@ -32,9 +32,17 @@ try {
     Copy-Item -LiteralPath $source -Destination (Join-Path $dist 'hivecontrol.exe') -Force
     Copy-Item -LiteralPath $km04 -Destination (Join-Path $dist 'gbild64.dll') -Force
     Copy-Item -LiteralPath (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $dist -Force
+    & (Join-Path $PSScriptRoot 'generate-license-report.ps1') -Root $root -OutputDirectory $dist -Target $rustTarget
     Invoke-HiveControlSign -Path (Join-Path $dist 'hivecontrol.exe')
 
-    $artifacts = @('hivecontrol.exe', 'gbild64.dll', 'THIRD_PARTY_NOTICES.md')
+    $artifacts = @(
+        'hivecontrol.exe',
+        'gbild64.dll',
+        'THIRD_PARTY_NOTICES.md',
+        'THIRD_PARTY_LICENSES.json',
+        'THIRD_PARTY_LICENSES.md',
+        'HiveControl.cdx.json'
+    )
     if (-not $SkipInstaller) {
         $makensis = if ($env:MAKENSIS_PATH -and (Test-Path -LiteralPath $env:MAKENSIS_PATH)) {
             $env:MAKENSIS_PATH

@@ -35,3 +35,5 @@
 - Add an automated administrator VM acceptance script and a signed release
   workflow with annotated-tag/version validation, Authenticode verification and
   draft GitHub Release creation.
+- Generate a target-filtered third-party license inventory and CycloneDX 1.5
+  SBOM for each packaged release.

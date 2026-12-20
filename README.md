@@ -189,8 +189,9 @@ capture-to-receive latency percentiles. The release installer is built with:
 
 The packaging script validates the KM04 hash, embedded shader/KM04 data and
 Cargo version, copies the current executable and notices into `dist`, compiles
-the NSIS installer, and writes `SHA256SUMS.txt` plus `release-manifest.json`.
-Omit `-Target` to use the rustc host target; pass `-SkipBuild` only when the
+the NSIS installer, generates dependency license reports and a CycloneDX SBOM,
+and writes `SHA256SUMS.txt` plus `release-manifest.json`. Omit `-Target`
+to use the rustc host target; pass `-SkipBuild` only when the
 matching release executable has already been built. To produce a standalone
 single-file executable for copying between test machines, run:
 
@@ -199,7 +200,9 @@ single-file executable for copying between test machines, run:
 ```
 
 The result is `dist\HiveControl-Windows-x64-OneFile.exe`, accompanied by its
-`.sha256` file, `onefile-manifest.json` and `THIRD_PARTY_NOTICES.md`.
+`.sha256` file, `onefile-manifest.json`, `THIRD_PARTY_NOTICES.md`,
+`THIRD_PARTY_LICENSES.json`, `THIRD_PARTY_LICENSES.md` and
+`HiveControl.cdx.json`.
 For signed releases, set `HIVECONTROL_SIGN_CERT` (PFX path),
 `HIVECONTROL_SIGN_PASSWORD` and optionally `HIVECONTROL_SIGNTOOL` /
 `HIVECONTROL_TIMESTAMP_URL`, then pass `-RequireSignature`. The complete

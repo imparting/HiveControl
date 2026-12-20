@@ -72,8 +72,9 @@ their hashes and manifests.
 - [ ] `THIRD_PARTY_NOTICES.md` accompanies both installer and onefile builds.
 - [ ] Onefile contains embedded DirectX shaders and KM04 runtime, and does not
       contain build-machine source paths.
-- [ ] SBOM, dependency-license inventory and vulnerability scan are attached to
-      the release record.
+- [ ] The generated `HiveControl.cdx.json`,
+      `THIRD_PARTY_LICENSES.json`, `THIRD_PARTY_LICENSES.md` and RustSec
+      vulnerability scan are attached to the release record.
 
 ## 4. Administrator Windows VM matrix
 
