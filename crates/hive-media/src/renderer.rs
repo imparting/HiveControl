@@ -11,12 +11,14 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 pub struct Renderer {
     pub device: ID3D11Device,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     swapchain: IDXGISwapChain1,
+    hwnd: HWND,
     tearing: bool,
     /// Wait for vblank when presenting (switchable during the session).
     pub vsync: bool,
@@ -174,6 +176,7 @@ impl Renderer {
                 vdev,
                 vctx,
                 swapchain,
+                hwnd,
                 tearing,
                 vsync,
                 size: (size.0.max(1), size.1.max(1)),
@@ -204,6 +207,7 @@ impl Renderer {
                 vdev,
                 vctx,
                 swapchain,
+                hwnd,
                 tearing: primary.tearing,
                 vsync,
                 size: (size.0.max(1), size.1.max(1)),
@@ -332,6 +336,12 @@ impl Renderer {
     /// Draws a decoded picture (`video` = picture size) letterboxed into the window and presents.
     pub fn draw(&mut self, d: &Decoded, video: (u32, u32)) -> Result<()> {
         unsafe {
+            // A minimized flip-model swapchain can stall Present until the
+            // window is restored; drop this picture instead (the viewer
+            // requests a fresh keyframe when it becomes active again).
+            if IsIconic(self.hwnd).as_bool() {
+                return Ok(());
+            }
             let mut td = D3D11_TEXTURE2D_DESC::default();
             d.texture.GetDesc(&mut td);
             self.ensure_vp((td.Width, td.Height), td.Format)?;

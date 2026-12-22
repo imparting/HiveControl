@@ -34,6 +34,7 @@ function Initialize-HiveControlBuildEnvironment {
         $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
         if (Test-Path -LiteralPath $kitsRoot) {
             $fxc = Get-ChildItem -LiteralPath $kitsRoot -Directory |
+                Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' } |
                 Sort-Object { [version]$_.Name } -Descending |
                 ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } |
                 Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |

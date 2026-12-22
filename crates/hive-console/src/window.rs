@@ -152,6 +152,9 @@ pub struct ConsoleState {
     mouse_buttons: u8,
     captured_tile: Option<HWND>,
     last_pointer: Option<(SessionId, u16, u16)>,
+    /// True between WM_SIZE(SIZE_MINIMIZED) and the next restore; decoder
+    /// renderers are paused and tile layout is left untouched meanwhile.
+    minimized: bool,
 }
 
 pub fn run(initial: Option<ConnectRequest>) -> Result<()> {
@@ -271,6 +274,7 @@ pub fn run_launch(initial: Option<ConsoleLaunch>) -> Result<()> {
         mouse_buttons: 0,
         captured_tile: None,
         last_pointer: None,
+        minimized: false,
     });
     unsafe {
         let state_ptr = Box::into_raw(state);
@@ -1052,6 +1056,9 @@ impl ConsoleState {
             metrics,
         ) {
             Ok(worker) => {
+                if self.minimized {
+                    worker.set_active(false);
+                }
                 self.renderers.insert(session, worker);
                 for tile in self.tiles.values() {
                     if tile.session == Some(session) {
@@ -1165,7 +1172,16 @@ impl ConsoleState {
         self.update_title();
     }
 
+    fn set_renderers_active(&self, active: bool) {
+        for worker in self.renderers.values() {
+            worker.set_active(active);
+        }
+    }
+
     fn layout_tiles(&mut self) {
+        if self.minimized {
+            return;
+        }
         let (width, height) = client_size(self.hwnd);
         let width = width.max(1) as i32;
         let height = height.max(1) as i32;
@@ -2278,7 +2294,23 @@ unsafe extern "system" fn console_wndproc(
             LRESULT(0)
         }
         WM_SIZE => {
-            (*pointer).layout_tiles();
+            let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+            (*pointer).minimized = minimized;
+            if minimized {
+                (*pointer).set_renderers_active(false);
+            } else {
+                (*pointer).set_renderers_active(true);
+                (*pointer).layout_tiles();
+            }
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW => {
+            if wparam.0 == 0 {
+                (*pointer).set_renderers_active(false);
+            } else if !(*pointer).minimized {
+                (*pointer).set_renderers_active(true);
+                (*pointer).layout_tiles();
+            }
             LRESULT(0)
         }
         WM_COMMAND => {

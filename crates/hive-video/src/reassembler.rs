@@ -83,6 +83,12 @@ impl Assembly {
 pub struct Reassembler {
     next: Option<u32>,
     next_deadline_ms: Option<u64>,
+    /// Latest frame id the sender reported as fully transmitted in a
+    /// heartbeat. Lets an idle stream be told apart from a lost frame:
+    /// capture is change-driven, so "no frame yet" is normal while the sender
+    /// is still at or before `next`, and only an advance past `next` proves a
+    /// frame is missing.
+    sender_last_id: Option<u32>,
     frames: BTreeMap<u32, Assembly>,
 }
 
@@ -91,6 +97,7 @@ impl Reassembler {
         Self {
             next: None,
             next_deadline_ms: None,
+            sender_last_id: None,
             frames: BTreeMap::new(),
         }
     }
@@ -193,6 +200,20 @@ impl Reassembler {
                 now_ms.saturating_sub(assembly.first_seen_ms) < MAX_FRAME_AGE_MS
             });
             if self.next.is_some() {
+                let next = self.next.unwrap();
+                // The sender may simply be idle (static desktop / changed
+                // content only): capture is change-driven and does not emit
+                // frames at a constant rate. Only treat the expected frame as
+                // lost when packets or a heartbeat prove the sender has moved
+                // past it; otherwise requesting a keyframe every grace period
+                // turns an idle screen into a continuous keyframe loop.
+                let advanced = self.frames.keys().any(|id| *id > next)
+                    || self
+                        .sender_last_id
+                        .is_some_and(|last| (last.wrapping_sub(next) as i32) >= 0);
+                if !advanced {
+                    return Ok(Vec::new());
+                }
                 if self
                     .next_deadline_ms
                     .is_some_and(|deadline| now_ms < deadline)
@@ -290,6 +311,12 @@ impl Reassembler {
         last_frame_id: u32,
         now_ms: u64,
     ) -> Result<Vec<ReassemblyEvent>, VideoError> {
+        if self
+            .sender_last_id
+            .is_none_or(|last| (last_frame_id.wrapping_sub(last) as i32) > 0)
+        {
+            self.sender_last_id = Some(last_frame_id);
+        }
         let mut events = Vec::new();
         if let Some(next) = self.next {
             if next <= last_frame_id {
@@ -417,10 +444,29 @@ mod tests {
     }
 
     #[test]
+    fn idle_stream_does_not_request_a_keyframe_after_the_grace_period() {
+        let mut reassembler = Reassembler::new();
+        reassembler.ingest(single_frame(20, true), 0).unwrap();
+        // The sender's heartbeat keeps reporting frame 20 while the desktop
+        // is static. That is idle, not loss: never request a keyframe.
+        reassembler.note_heartbeat(20, 30).unwrap();
+        for now in [50, 121, 500, 5_000] {
+            assert!(
+                reassembler.poll(now).unwrap().is_empty(),
+                "idle stream must not request a keyframe at {now} ms"
+            );
+        }
+    }
+
+    #[test]
     fn missing_next_frame_requests_a_keyframe_after_the_grace_period() {
         let mut reassembler = Reassembler::new();
         reassembler.ingest(single_frame(20, true), 0).unwrap();
         assert!(reassembler.poll(50).unwrap().is_empty());
+        // The sender heartbeat proves frame 21 finished transmitting even
+        // though nothing of it arrived, so it was lost and needs recovery.
+        reassembler.note_heartbeat(21, 60).unwrap();
+        assert!(reassembler.poll(100).unwrap().is_empty());
         let events = reassembler.poll(121).unwrap();
         assert!(events
             .iter()

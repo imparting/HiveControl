@@ -60,6 +60,13 @@ struct QueueState {
     frames: VecDeque<QueuedFrame>,
     closed: bool,
     reset: bool,
+    /// False while the console window is minimized or hidden. Incoming
+    /// frames are dropped instead of queued and nothing is presented, so a
+    /// minimized window can never wedge the render thread inside Present or
+    /// build up stale video; resuming flushes the decoder and asks for one
+    /// fresh keyframe.
+    active: bool,
+    resumed: bool,
     preparing_stream: Option<StreamConfig>,
     pending_stream: Option<StreamConfig>,
     cancel_switch: bool,
@@ -74,6 +81,8 @@ struct FrameBatch {
     frames: Vec<QueuedFrame>,
     reset: bool,
     closed: bool,
+    active: bool,
+    resumed: bool,
     preparing: Option<StreamConfig>,
     applied: Option<StreamConfig>,
     cancelled: bool,
@@ -86,6 +95,8 @@ impl VideoSession {
                 frames: VecDeque::new(),
                 closed: false,
                 reset: false,
+                active: true,
+                resumed: false,
                 preparing_stream: None,
                 pending_stream: None,
                 cancel_switch: false,
@@ -96,7 +107,7 @@ impl VideoSession {
 
     fn push(&self, frame: AssembledFrame) {
         let mut state = self.state.lock().unwrap();
-        if state.closed {
+        if state.closed || !state.active {
             return;
         }
         if frame.data.len() > MAX_QUEUED_BYTES {
@@ -141,6 +152,21 @@ impl VideoSession {
         self.cv.notify_all();
     }
 
+    /// Pauses decoding/presenting while the console window is minimized or
+    /// hidden and drops incoming frames; restoring clears stale frames and
+    /// makes the render loop request a fresh keyframe.
+    fn set_active(&self, active: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.active == active {
+            return;
+        }
+        state.active = active;
+        state.frames.clear();
+        state.resumed = active;
+        drop(state);
+        self.cv.notify_all();
+    }
+
     /// Announces the target of a profile renegotiation. Unlike the previous
     /// queue-hold design, old frames keep flowing and rendering while the Agent
     /// builds the replacement encoder, so the picture never freezes during the
@@ -180,6 +206,7 @@ impl VideoSession {
             && state.preparing_stream.is_none()
             && state.pending_stream.is_none()
             && !state.cancel_switch
+            && !state.resumed
         {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -188,10 +215,18 @@ impl VideoSession {
             let (next, _) = self.cv.wait_timeout(state, remaining).unwrap();
             state = next;
         }
+        let active = state.active;
         FrameBatch {
-            frames: state.frames.drain(..).collect(),
+            frames: if active {
+                state.frames.drain(..).collect()
+            } else {
+                state.frames.clear();
+                Vec::new()
+            },
             reset: std::mem::take(&mut state.reset),
             closed: state.closed,
+            active,
+            resumed: std::mem::take(&mut state.resumed),
             preparing: state.preparing_stream.take(),
             applied: state.pending_stream.take(),
             cancelled: std::mem::take(&mut state.cancel_switch),
@@ -424,6 +459,13 @@ impl RenderWorker {
         {
             self.video.wake();
         }
+    }
+
+    /// Pauses/resumes decoding and presentation for a minimized/hidden
+    /// console window. Inactive sessions drop incoming frames instead of
+    /// queueing them; resuming requests a fresh keyframe.
+    pub fn set_active(&self, active: bool) {
+        self.video.set_active(active);
     }
 }
 
@@ -714,6 +756,17 @@ fn render_loop(
         }
         let batch = video.wait_batch(Duration::from_millis(500));
 
+        if batch.resumed {
+            // Frames received while minimized were dropped and the decoder was
+            // not fed, so its reference chain is stale: flush it and resume at
+            // a fresh keyframe instead of presenting a broken or frozen stream.
+            session.flush();
+            skip_until_key = true;
+            last_keyframe_request = None;
+            last_rendered_at = Instant::now();
+            request_keyframe(&backend, session_id, &mut last_keyframe_request);
+        }
+
         // `Begin` only asks us to pre-open the decoder for the target size.
         // Frames from the old stream are deliberately not held: the render
         // thread keeps decoding and presenting them while the Agent builds
@@ -763,16 +816,21 @@ fn render_loop(
         if handle_commands(&mut session, &commands) {
             return;
         }
+        if !batch.active {
+            // Minimized/hidden: frames are already dropped at push time and
+            // nothing is presented, so the swap chain cannot block a DWM
+            // Present while the window is not visible.
+            continue;
+        }
         if batch.frames.is_empty() {
             if batch.closed {
                 return;
             }
             // If the prediction chain was broken and the keyframe request was
-            // lost, do not wait forever with a frozen picture. A static
-            // desktop can legitimately have no new frames, so re-request only
-            // after a couple of seconds; the Agent can resend the last image
-            // as a keyframe.
-            if last_rendered_at.elapsed() >= Duration::from_secs(2) {
+            // lost, do not wait forever with a frozen picture. When the chain
+            // is healthy, a static desktop legitimately produces no frames at
+            // all, so never request keyframes just because the stream is idle.
+            if skip_until_key && last_rendered_at.elapsed() >= Duration::from_secs(2) {
                 request_keyframe(&backend, session_id, &mut last_keyframe_request);
                 last_rendered_at = Instant::now();
             }
@@ -987,6 +1045,35 @@ mod tests {
             .map(|id| frame(id, id == 0, id as u64, now))
             .collect::<Vec<_>>();
         assert_eq!(plan_catch_up(&batch, 144, now), CatchUp::DecodeAll);
+    }
+
+    #[test]
+    fn inactive_session_drops_frames_and_reports_one_resume() {
+        let video = VideoSession::new();
+        let make = |id: u32| AssembledFrame {
+            id,
+            key: true,
+            capture_us: 0,
+            data: vec![id as u8].into(),
+        };
+        video.set_active(false);
+        video.push(make(1));
+        assert!(
+            video.state.lock().unwrap().frames.is_empty(),
+            "frames must be dropped while the console is minimized"
+        );
+        let batch = video.wait_batch(Duration::ZERO);
+        assert!(!batch.active);
+        assert!(batch.frames.is_empty());
+
+        video.set_active(true);
+        let batch = video.wait_batch(Duration::ZERO);
+        assert!(batch.active);
+        assert!(batch.resumed, "restoring must trigger a fresh keyframe");
+        assert!(batch.frames.is_empty());
+        let batch = video.wait_batch(Duration::ZERO);
+        assert!(batch.active);
+        assert!(!batch.resumed);
     }
 
     #[test]
