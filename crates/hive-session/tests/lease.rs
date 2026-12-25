@@ -157,6 +157,61 @@ fn disconnect_releases_control_but_reserves_host_for_reconnect_grace() {
 }
 
 #[test]
+fn explicit_release_clears_the_lease_without_reconnect_grace() {
+    let mut c = Coordinator::new();
+    let a = host(1);
+    let b = host(2);
+    let ClaimDecision::Ready { epoch: ea, .. } = c.request_claim(a, "A", false, 0).unwrap() else {
+        panic!()
+    };
+    c.confirm_claim(ea, 0).unwrap();
+    c.release(a, ea, 10).unwrap();
+    assert!(c.active().is_none());
+    assert_eq!(c.role(), Role::Idle);
+    assert_eq!(
+        c.release(a, ea, 11),
+        Err(hive_session::lease::LeaseError::NotController)
+    );
+
+    // A different HostId must be able to claim the machine immediately, with
+    // no 5-second reconnect grace reservation left behind by the old HostId.
+    let ClaimDecision::Ready {
+        epoch: eb,
+        displaced,
+    } = c.request_claim(b, "B", false, 12).unwrap()
+    else {
+        panic!("explicit release must not reserve the machine for old HostId");
+    };
+    assert!(displaced.is_none());
+    assert!(matches!(
+        c.confirm_claim(eb, 13).unwrap(),
+        ConfirmOutcome::Activated { lease, .. } if lease.host_id == b
+    ));
+}
+
+#[test]
+fn release_can_also_clear_a_matching_grace_reservation() {
+    let mut c = Coordinator::new();
+    let a = host(1);
+    let b = host(2);
+    let ClaimDecision::Ready { epoch, .. } = c.request_claim(a, "A", false, 0).unwrap() else {
+        panic!()
+    };
+    c.confirm_claim(epoch, 0).unwrap();
+    c.disconnect(a, epoch, 10).unwrap();
+    c.release(a, epoch, 11).unwrap();
+    let ClaimDecision::Ready {
+        epoch: eb,
+        displaced,
+    } = c.request_claim(b, "B", false, 12).unwrap()
+    else {
+        panic!("released grace must not block another host");
+    };
+    assert!(displaced.is_none());
+    assert_eq!(eb, LeaseEpoch(2));
+}
+
+#[test]
 fn beginning_a_local_host_session_cancels_an_idle_reconnect_reservation() {
     let mut c = Coordinator::new();
     let a = host(1);

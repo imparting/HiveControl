@@ -296,8 +296,16 @@ async fn run_backend(
                     // One release pass for the whole pool, bounded so a
                     // slow/dead Agent cannot stall console teardown.
                     let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(6),
+                        std::time::Duration::from_secs(4),
                         pool.release_all(),
+                    )
+                    .await;
+                    // Tell Agents this close is deliberate so the lease is
+                    // cleared immediately instead of blocking an instant
+                    // reconnect behind the 5s reconnect grace.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        pool.release_leases(),
                     )
                     .await;
                     break;
@@ -675,6 +683,9 @@ async fn connect_command(
         Ok(session) => {
             if let Some(info) = session_info(pool, session) {
                 send_event(events, notify, ConsoleEvent::SessionConnected(info));
+            }
+            if let Ok(status) = pool.sink_status(session).await {
+                send_event(events, notify, ConsoleEvent::SinkStatus { session, status });
             }
             emit_policy(pool, events, notify);
             emit_groups(pool, events, notify);

@@ -16,7 +16,9 @@ use hive_protocol::udp::{
 };
 use hive_protocol::video::{negotiate, DisplayMode, VideoProfile};
 use hive_protocol::{HostId, LeaseEpoch, BYE_REPLACED, PROTOCOL_VERSION, T_BYE, T_HIVE};
-use hive_session::lease::{ClaimDecision, ConfirmOutcome, Coordinator, MachineRoleLock, RoleGuard};
+use hive_session::lease::{
+    ClaimDecision, ConfirmOutcome, Coordinator, LeaseSnapshot, MachineRoleLock, RoleGuard,
+};
 use hive_sinks::{InputSink, SinkControl};
 use hive_video::{
     decode_nack_datagram, encode_heartbeat_datagram, EncodedVideoFrame, Nack, VideoSender,
@@ -145,6 +147,10 @@ pub struct AgentConfig {
     pub display: DisplayMode,
     pub video_source: Option<AgentVideoSource>,
     pub machine_role: Option<Arc<dyn MachineRoleLock>>,
+    /// Shared flag set while a controller holds the active lease. The Agent
+    /// worker mirrors it into the local presence handoff file so the UI can
+    /// lock machine name and password editing while controlled.
+    pub controlled: Option<Arc<AtomicBool>>,
     pub logger: Option<Arc<dyn AgentLogger>>,
 }
 
@@ -201,6 +207,7 @@ impl AbsoluteSequenceGate {
 struct AgentRuntime {
     coordinator: Mutex<Coordinator>,
     active: Mutex<Option<ActivePeer>>,
+    controlled: Option<Arc<AtomicBool>>,
     role_guard: Mutex<Option<(LeaseEpoch, RoleGuard)>>,
     input_fenced: AtomicBool,
     absolute_sequence: Mutex<AbsoluteSequenceGate>,
@@ -217,10 +224,11 @@ struct AgentRuntime {
 }
 
 impl AgentRuntime {
-    fn new() -> Self {
+    fn new(controlled: Option<Arc<AtomicBool>>) -> Self {
         Self {
             coordinator: Mutex::new(Coordinator::new()),
             active: Mutex::new(None),
+            controlled,
             role_guard: Mutex::new(None),
             input_fenced: AtomicBool::new(false),
             absolute_sequence: Mutex::new(AbsoluteSequenceGate::default()),
@@ -228,6 +236,12 @@ impl AgentRuntime {
             input_tx: Mutex::new(None),
             input_enqueued: AtomicU64::new(0),
             input_applied: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn set_controlled(&self, active: bool) {
+        if let Some(flag) = &self.controlled {
+            flag.store(active, Ordering::SeqCst);
         }
     }
 
@@ -247,6 +261,7 @@ impl AgentRuntime {
             source_ip,
         });
         self.input_fenced.store(false, Ordering::SeqCst);
+        self.set_controlled(true);
     }
 
     fn has_role_guard(&self) -> bool {
@@ -284,13 +299,18 @@ impl AgentRuntime {
         epoch: LeaseEpoch,
         sink: &Arc<dyn InputSink>,
     ) -> bool {
+        // Keep the coordinator lock while clearing the peer, releasing held
+        // input and updating the controlled flag: a fast same-Host reconnect
+        // may try to activate during reconnect grace, and must not have its
+        // brand-new active peer released or its controlled flag cleared by
+        // this old connection's teardown.
+        let mut coordinator = self.coordinator.lock().unwrap();
+        let disconnected = coordinator.disconnect(host_id, epoch, now_ms()).is_ok();
         self.remove_active_if(epoch);
-        let disconnected = {
-            let mut coordinator = self.coordinator.lock().unwrap();
-            coordinator.disconnect(host_id, epoch, now_ms()).is_ok()
-        };
         if disconnected {
+            self.input_fenced.store(true, Ordering::SeqCst);
             let _ = sink.release_all();
+            self.set_controlled(false);
         }
         self.remove_role_guard_if(epoch);
         disconnected
@@ -395,6 +415,7 @@ impl AgentRuntime {
         self.input_fenced.store(false, Ordering::SeqCst);
         drop(active);
         self.update_role_epoch(old_epoch, new_epoch);
+        self.set_controlled(true);
         old.map(|peer| peer.commands)
     }
 
@@ -426,6 +447,40 @@ impl AgentRuntime {
         if active.as_ref().is_some_and(|peer| peer.epoch == epoch) {
             *active = None;
         }
+    }
+
+    /// Explicit `ReleaseLease` teardown for a controller that closed on
+    /// purpose. Unlike `cleanup_active`, it clears the lease without arming
+    /// the reconnect-grace reservation, releases held input and the machine
+    /// role guard, and stops any further queued input from being applied.
+    async fn release_active(
+        &self,
+        host_id: HostId,
+        epoch: LeaseEpoch,
+        sink: &Arc<dyn InputSink>,
+    ) -> Result<LeaseSnapshot, hive_session::lease::LeaseError> {
+        // Fence new input and drain already queued UDP events before the
+        // final release_all, so a key/button queued just before the controller
+        // closed cannot be re-applied after the release.
+        self.input_fenced.store(true, Ordering::SeqCst);
+        self.wait_input_drained().await;
+        let mut coordinator = self.coordinator.lock().unwrap();
+        let lease = match coordinator.release(host_id, epoch, now_ms()) {
+            Ok(lease) => lease,
+            Err(error) => {
+                // A force takeover may have installed a new controller while
+                // we were draining; do not leave its input fenced.
+                self.input_fenced.store(false, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        // Hold the coordinator lock until the old peer is removed and its
+        // held input released, so a new claim cannot activate in between.
+        self.remove_active_if(epoch);
+        let _ = sink.release_all();
+        self.set_controlled(false);
+        self.remove_role_guard_if(epoch);
+        Ok(lease)
     }
 }
 #[derive(Debug)]
@@ -523,7 +578,7 @@ pub async fn serve_agent_with_udp(
     udp: Arc<UdpSocket>,
     config: AgentConfig,
 ) -> Result<(), TransportError> {
-    let runtime = Arc::new(AgentRuntime::new());
+    let runtime = Arc::new(AgentRuntime::new(config.controlled.clone()));
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<InputEvent>();
     runtime.set_input_sender(input_tx);
     let worker_config = config.clone();
@@ -2128,6 +2183,30 @@ async fn active_loop(
                             )
                             .await?;
                     }
+                    ControlMessage::ReleaseLease { lease_epoch } if lease_epoch == epoch.0 => {
+                        match runtime.release_active(host_id, epoch, &config.sink).await {
+                            Ok(_) => {
+                                let _ = sender
+                                    .send_control(
+                                        control.request_id,
+                                        ControlMessage::LeaseReleased {
+                                            lease_epoch: epoch.0,
+                                        },
+                                    )
+                                    .await;
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                sender
+                                    .send_error(
+                                        control.request_id,
+                                        "not_controller",
+                                        "the lease is no longer active",
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
                     ControlMessage::Bye { .. } => return Ok(()),
                     other => {
                         sender
@@ -2348,7 +2427,7 @@ mod lease_cleanup_tests {
 
     #[test]
     fn cleanup_active_frees_lease_peer_and_role_guard() {
-        let runtime = AgentRuntime::new();
+        let runtime = AgentRuntime::new(None);
         let host_id = HostId(Uuid::from_u128(77));
         let now = now_ms();
         let epoch = match runtime

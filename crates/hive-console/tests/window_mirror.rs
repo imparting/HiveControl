@@ -5,6 +5,7 @@ use hive_console::backend::{ConnectRequest, ConsoleLaunch, LaunchSlot};
 use hive_console::window;
 use hive_protocol::video::DisplayMode;
 use hive_protocol::AgentId;
+use hive_service::ui_settings::{save_ui_settings, UiSettings};
 use hive_session::policy::Layout;
 use hive_sinks::{RecordingSink, SinkKind};
 use hive_transport::server::{serve_agent, AgentConfig, AgentVideoSource};
@@ -107,6 +108,17 @@ fn unix_time_us() -> u64 {
 
 #[test]
 fn workbench_mirrors_one_agent_into_multiple_slots_and_keeps_slots_on_disconnect() {
+    let settings_path = std::env::temp_dir().join(format!(
+        "hivecontrol-mirror-test-{}.json",
+        std::process::id()
+    ));
+    std::env::set_var("HIVECONTROL_UI_SETTINGS", &settings_path);
+    std::env::set_var("HIVECONTROL_SKIP_QUALITY_PROBE", "1");
+    let settings = UiSettings {
+        dark: Some(true),
+        ..Default::default()
+    };
+    assert!(save_ui_settings(&settings));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -133,6 +145,7 @@ fn workbench_mirrors_one_agent_into_multiple_slots_and_keeps_slots_on_disconnect
         },
         video_source: Some(AgentVideoSource::new(video_tx.clone())),
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = runtime.spawn(async move {

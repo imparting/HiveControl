@@ -31,9 +31,13 @@ Low-latency video tiles use native Win32 child windows with D3D11 rendering.
   continuous Host-side UDP receiver. The Agent paces at uulan's 750 Mbit/s
   default while keeping NACK retransmits ahead of queued video, and repeated
   viewer heartbeats no longer trigger periodic keyframes.
-- uulan-style LAN video defaults: automatic single-viewer streams start at
-  1080p30 (~3 Mbit/s), four streams at 720p30, and nine at 540p30, with higher
-  profiles available manually. The Agent backs off bitrate on NACK, pacer
+- Five fixed quality presets (性能 / 流畅 / 标准 / 高清 / 超高清) apply
+  uniformly to every layout and zoom mode. Resolution, frame rate and bitrate
+  are hard-coded; the main settings page only chooses which tiers appear in the
+  console ButtonGroup. A brief startup probe encodes and decodes one frame at
+  each tier and disables tiers the local machine may not support. The console
+  re-encodes the current picture immediately when the selected preset changes,
+  even on a static desktop. The Agent backs off bitrate on NACK, pacer
   backlog, keyframe storms and UDP send errors; complete UDP frames go straight
   from the receiver into bounded per-tile queues, the reassembler NACKs only
   real holes (heartbeats catch lost tails), and the sender uses uulan's 16 KB

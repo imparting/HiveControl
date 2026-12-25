@@ -6,6 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+hive-media = { path = "../hive-media" }
+hive-protocol = { path = "../hive-protocol" }
 hive-session = { path = "../hive-session" }
 serde.workspace = true
 serde_json.workspace = true

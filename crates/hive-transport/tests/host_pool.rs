@@ -37,6 +37,7 @@ async fn agent(n: u128, display: DisplayMode) -> TestAgent {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let task = tokio::spawn(async move {
@@ -60,7 +61,7 @@ fn display(width: u16, height: u16) -> DisplayMode {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pool_connects_nine_agents_and_applies_grid_profiles() {
+async fn pool_connects_nine_agents_and_applies_the_unified_quality_profile() {
     let mut agents = Vec::new();
     for n in 1..=9 {
         agents.push(agent(n, display(1920, 1080)).await);
@@ -78,7 +79,11 @@ async fn pool_connects_nine_agents_and_applies_grid_profiles() {
         let video = pool.negotiated_video(session).unwrap();
         assert_eq!(
             (video.width, video.height, video.fps, video.max_kbps),
-            (960, 540, 30, 2_000)
+            (1920, 1080, 30, 4_976)
+        );
+        assert_eq!(
+            pool.video_profile_for(session).unwrap(),
+            VideoProfile::standard()
         );
     }
     for item in agents {
@@ -333,7 +338,7 @@ async fn sustained_mouse_stream_stays_coalesced_and_does_not_delay_the_newest_sa
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pool_grows_layout_and_rebalances_profiles_as_agents_join_and_leave() {
+async fn pool_grows_layout_and_keeps_the_unified_quality_profile() {
     let a1 = agent(1, display(1920, 1080)).await;
     let a2 = agent(2, display(1920, 1080)).await;
     let mut pool = HostPool::new();
@@ -344,7 +349,10 @@ async fn pool_grows_layout_and_rebalances_profiles_as_agents_join_and_leave() {
         .await
         .unwrap();
     assert_eq!(pool.policy().layout(), Layout::One);
-    assert_eq!(pool.video_profile_for(s1).unwrap(), VideoProfile::smooth());
+    assert_eq!(
+        pool.video_profile_for(s1).unwrap(),
+        VideoProfile::standard()
+    );
 
     let s2 = pool
         .connect("2".into(), a2.address, "secret")
@@ -354,13 +362,16 @@ async fn pool_grows_layout_and_rebalances_profiles_as_agents_join_and_leave() {
     for session in [s1, s2] {
         assert_eq!(
             pool.video_profile_for(session).unwrap(),
-            VideoProfile::grid4_smooth()
+            VideoProfile::standard()
         );
-        assert_eq!(pool.negotiated_video(session).unwrap().width, 1280);
+        assert_eq!(pool.negotiated_video(session).unwrap().width, 1920);
     }
 
     pool.disconnect(s2).await.unwrap();
-    assert_eq!(pool.video_profile_for(s1).unwrap(), VideoProfile::smooth());
+    assert_eq!(
+        pool.video_profile_for(s1).unwrap(),
+        VideoProfile::standard()
+    );
     assert_eq!(pool.negotiated_video(s1).unwrap().width, 1920);
 
     a1.task.abort();
@@ -384,7 +395,7 @@ async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display()
     let auto = pool.negotiated_video(session).unwrap();
     assert_eq!(
         (auto.width, auto.height, auto.fps, auto.max_kbps),
-        (1774, 996, 30, 3_000)
+        (1774, 996, 30, 4_240)
     );
 
     for (profile, expected) in [
@@ -419,14 +430,14 @@ async fn manual_quality_overrides_change_negotiated_bitrate_on_a_small_display()
     let auto = pool.negotiated_video(session).unwrap();
     assert_eq!(
         (auto.width, auto.height, auto.fps, auto.max_kbps),
-        (1774, 996, 30, 3_000)
+        (1774, 996, 30, 4_240)
     );
     assert_eq!(pool.stream_generation(session), Some(5));
     a1.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn zoom_reconfigures_only_the_selected_stream() {
+async fn zoom_keeps_the_unified_quality_profile_for_all_sessions() {
     let a1 = agent(1, display(1920, 1080)).await;
     let a2 = agent(2, display(1920, 1080)).await;
     let mut pool = HostPool::new();
@@ -440,13 +451,16 @@ async fn zoom_reconfigures_only_the_selected_stream() {
         .unwrap();
 
     pool.zoom(s1).await.unwrap();
-    assert_eq!(pool.video_profile_for(s1).unwrap(), VideoProfile::smooth());
+    assert_eq!(
+        pool.video_profile_for(s1).unwrap(),
+        VideoProfile::standard()
+    );
     assert_eq!(
         pool.video_profile_for(s2).unwrap(),
-        VideoProfile::grid4_smooth()
+        VideoProfile::standard()
     );
     assert_eq!(pool.negotiated_video(s1).unwrap().width, 1920);
-    assert_eq!(pool.negotiated_video(s2).unwrap().width, 1280);
+    assert_eq!(pool.negotiated_video(s2).unwrap().width, 1920);
 
     a1.task.abort();
     a2.task.abort();

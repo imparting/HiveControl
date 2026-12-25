@@ -37,6 +37,15 @@ pub enum ControlMessage {
     LeaseGranted {
         lease_epoch: u64,
     },
+    /// Controller is closing gracefully and hands the lease back immediately,
+    /// instead of letting the Agent keep a reconnect-grace reservation that
+    /// would reject a different HostId opening a fresh console right away.
+    ReleaseLease {
+        lease_epoch: u64,
+    },
+    LeaseReleased {
+        lease_epoch: u64,
+    },
     SetPaused {
         lease_epoch: u64,
         paused: bool,

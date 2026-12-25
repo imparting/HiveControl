@@ -17,6 +17,7 @@ mod qsv;
 mod reason;
 mod win;
 
+pub mod capability;
 pub mod capture;
 pub mod decoder;
 pub mod displays;

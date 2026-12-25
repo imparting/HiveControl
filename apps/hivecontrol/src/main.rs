@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use hive_console::backend::ConnectRequest;
@@ -222,6 +223,21 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             } else {
                 AgentConfigFile::default()
             };
+            // Never let an elevated request rename the machine or change the
+            // connection password while a controller holds the Agent lease.
+            let controlled = hive_service::config::read_presence_status()
+                .filter(|status| status.enabled && status.is_fresh(10_000))
+                .is_some_and(|status| status.controlled);
+            if controlled
+                && (update.name != current.name
+                    || update
+                        .password
+                        .as_ref()
+                        .is_some_and(|password| password != &current.password))
+            {
+                let _ = std::fs::remove_file(&path);
+                anyhow::bail!("本机正在被远程控制，无法修改本机名称和连接密码");
+            }
             let config = apply_config_update(&current, &update);
             let result = write_config(&config)
                 .with_context(|| format!("apply elevated Agent config request {}", path.display()));
@@ -589,9 +605,11 @@ async fn run_agent(
             let _ = presence_stop_rx.changed().await;
         },
     ));
+    let controlled = Arc::new(AtomicBool::new(false));
     let (report_stop_tx, report_stop_rx) = tokio::sync::watch::channel(false);
     let report_task = tokio::spawn(report_controller_presence(
         Arc::clone(&controller_tracker),
+        Arc::clone(&controlled),
         report_stop_rx,
     ));
     println!("Agent listening on {tcp} (UDP {media_port}, discovery {discovery_port})");
@@ -613,6 +631,7 @@ async fn run_agent(
             display: display_mode,
             video_source: Some(video_source),
             machine_role: Some(Arc::new(hive_service::role::WindowsMachineRoleLock::new())),
+            controlled: Some(controlled),
             logger: Some(Arc::new(FileAgentLogger)),
         },
     );
@@ -685,13 +704,28 @@ async fn run_agent(
 }
 async fn report_controller_presence(
     tracker: Arc<ControllerTracker>,
+    controlled: Arc<AtomicBool>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut last_count = None;
+    let mut last_controlled = None;
+    let mut last_write: Option<std::time::Instant> = None;
     loop {
         let count = tracker.active_count(tokio::time::Instant::now());
-        let _ = write_presence_status(count);
+        let controlled_now = controlled.load(Ordering::SeqCst);
+        let changed = last_count != Some(count) || last_controlled != Some(controlled_now);
+        // Write immediately on a lease/controller change so the local UI
+        // locks name/password as soon as control starts; refresh periodically
+        // otherwise so the presence file never goes stale.
+        if (changed || last_write.is_none_or(|last| last.elapsed() >= Duration::from_secs(2)))
+            && write_presence_status(count, controlled_now).is_ok()
+        {
+            last_count = Some(count);
+            last_controlled = Some(controlled_now);
+            last_write = Some(std::time::Instant::now());
+        }
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             _ = stop.changed() => break,
         }
     }

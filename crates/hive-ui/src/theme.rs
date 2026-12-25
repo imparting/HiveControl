@@ -1,8 +1,5 @@
-use std::path::PathBuf;
-
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
-use serde::{Deserialize, Serialize};
 
 pub const LIGHT: &str = "HiveControl Light";
 pub const DARK: &str = "HiveControl Dark";
@@ -45,42 +42,16 @@ pub fn apply(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     cx.refresh_windows();
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct UiSettings {
-    dark: Option<bool>,
-}
-
-fn settings_path() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("HiveControl")
-        .join("settings.json")
-}
-
-/// Loads the last theme choice. Missing or malformed files fall back to the
-/// caller's default (dark) instead of blocking application startup.
+/// Loads the last theme choice from the shared UI settings. Missing or
+/// malformed files fall back to the caller's default (dark).
 pub fn load_dark_preference() -> Option<bool> {
-    std::fs::read(settings_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<UiSettings>(&bytes).ok())
-        .and_then(|settings| settings.dark)
+    hive_service::ui_settings::load_ui_settings().dark
 }
 
-/// Persists the theme choice next to the other per-user HiveControl data.
-/// Failure is non-fatal: the active theme still changes for this session.
+/// Persists the theme choice while preserving the other console preferences
+/// stored in the same settings file.
 pub fn save_dark_preference(dark: bool) {
-    let path = settings_path();
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec_pretty(&UiSettings { dark: Some(dark) }) else {
-        return;
-    };
-    let _ = crate::connections::atomic_write(&path, &bytes);
+    let mut settings = hive_service::ui_settings::load_ui_settings();
+    settings.dark = Some(dark);
+    let _ = hive_service::ui_settings::save_ui_settings(&settings);
 }

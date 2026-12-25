@@ -59,12 +59,11 @@ impl Layout {
         }
     }
 
+    /// Legacy preview profile helper kept for API compatibility. Console
+    /// quality is now unified across every layout by the user-editable five
+    /// presets, so automatic layout profiles no longer drive streams.
     pub const fn preview_profile(self) -> VideoProfile {
-        match self.capacity() {
-            1 => VideoProfile::solo(),
-            2..=4 => VideoProfile::grid4(),
-            _ => VideoProfile::grid9(),
-        }
+        VideoProfile::standard()
     }
 }
 
@@ -292,11 +291,9 @@ impl HostPolicy {
 
     pub fn video_profile_for(&self, session_id: SessionId) -> Result<VideoProfile, PolicyError> {
         self.require_session(session_id)?;
-        if self.zoomed == Some(session_id) {
-            Ok(VideoProfile::solo())
-        } else {
-            Ok(self.layout.preview_profile())
-        }
+        // Every layout and zoom mode uses the same quality presets; the
+        // console selects one of the five shared user profiles as override.
+        Ok(VideoProfile::standard())
     }
 
     pub fn negotiated_video(&self, session_id: SessionId) -> Result<NegotiatedVideo, PolicyError> {

@@ -142,6 +142,51 @@ impl VideoProfile {
             bpp_hundredths: 8,
         }
     }
+
+    /// Unified default quality profile used by every layout until the
+    /// console selects one of the user-editable five quality presets.
+    pub const fn standard() -> Self {
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 30,
+            max_kbps: 8_000,
+            bpp_hundredths: 8,
+        }
+    }
+
+    /// Lowest-bandwidth quality preset: 540p30 at 1.5 Mbit/s.
+    pub const fn performance() -> Self {
+        Self {
+            max_width: 960,
+            max_height: 540,
+            max_fps: 30,
+            max_kbps: 1_500,
+            bpp_hundredths: 4,
+        }
+    }
+
+    /// High quality preset: 1080p60 with a 0.12 bpp screen-content target.
+    pub const fn high() -> Self {
+        Self {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            max_kbps: 20_000,
+            bpp_hundredths: 12,
+        }
+    }
+
+    /// Ultra quality preset: up to 4K60 with a 0.20 bpp target.
+    pub const fn ultra() -> Self {
+        Self {
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            max_kbps: 60_000,
+            bpp_hundredths: 20,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

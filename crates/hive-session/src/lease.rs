@@ -290,6 +290,35 @@ impl Coordinator {
         })
     }
 
+    /// Explicit graceful release: removes the active lease or any matching
+    /// reconnect-grace reservation without creating a new grace window, so a
+    /// controller (or a freshly started console with a new HostId) can claim
+    /// the machine immediately.
+    pub fn release(
+        &mut self,
+        host_id: HostId,
+        epoch: LeaseEpoch,
+        now_ms: u64,
+    ) -> Result<LeaseSnapshot, LeaseError> {
+        self.expire(now_ms);
+        if let Some(active) = &self.active {
+            if active.host_id == host_id && active.epoch == epoch {
+                let lease = self.active.take().expect("checked above");
+                self.grace = None;
+                return Ok(lease);
+            }
+            return Err(LeaseError::NotController);
+        }
+        if let Some(grace) = &self.grace {
+            if grace.lease.host_id == host_id && grace.lease.epoch == epoch {
+                let lease = grace.lease.clone();
+                self.grace = None;
+                return Ok(lease);
+            }
+        }
+        Err(LeaseError::NotController)
+    }
+
     pub fn disconnect(
         &mut self,
         host_id: HostId,

@@ -743,10 +743,14 @@ fn render_loop(
     fps: u32,
 ) {
     let mut current_fps = fps.max(1);
-    let mut skip_until_key = false;
+    // A fresh subscription has no picture yet and may have missed the stream's
+    // keyframe while the renderer was being created. Skip queued delta frames
+    // and ask for one clean IDR instead of feeding a decoder an empty DPB.
+    let mut skip_until_key = true;
     let mut pending_switch: Option<StreamConfig> = None;
     let mut prepared_decoder: Option<PreparedDecoder> = None;
     let mut last_keyframe_request: Option<Instant> = None;
+    request_keyframe(&backend, session_id, &mut last_keyframe_request);
     let mut last_rendered_at = Instant::now();
     let mut stats = StatsAccum::default();
 
@@ -979,10 +983,10 @@ fn render_loop(
             );
         }
 
-        if let Some((decoded, capture_us)) = newest.as_ref() {
+        if let Some((decoded, capture_us)) = newest {
             if session.draw_decoded(decoded).is_ok() {
                 stats.frames = stats.frames.saturating_add(1);
-                stats.record_latency(capture_age_us(*capture_us));
+                stats.record_latency(capture_age_us(capture_us));
                 last_rendered_at = Instant::now();
             } else {
                 stats.dropped = stats.dropped.saturating_add(1);
@@ -990,6 +994,13 @@ fn render_loop(
                 skip_until_key = true;
                 request_keyframe(&backend, session_id, &mut last_keyframe_request);
             }
+        }
+        // Even if delta frames keep arriving while waiting for a start/resume
+        // reference picture, retry a lost keyframe request instead of staying
+        // black forever.
+        if skip_until_key && last_rendered_at.elapsed() >= Duration::from_secs(2) {
+            request_keyframe(&backend, session_id, &mut last_keyframe_request);
+            last_rendered_at = Instant::now();
         }
         stats.publish(&metrics, Instant::now());
     }

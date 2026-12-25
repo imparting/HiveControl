@@ -63,7 +63,7 @@ fn layout_capacity_is_enforced_and_shrinking_keeps_session_order() {
 }
 
 #[test]
-fn zoom_alone_selects_the_quality_profile_and_focus_alone_does_not() {
+fn all_layouts_and_zoom_use_the_unified_quality_profile() {
     let mut policy = HostPolicy::new();
     policy.set_layout(Layout::Nine).unwrap();
     add(&mut policy, 1);
@@ -72,31 +72,31 @@ fn zoom_alone_selects_the_quality_profile_and_focus_alone_does_not() {
     policy.focus(session(1)).unwrap();
     assert_eq!(
         policy.video_profile_for(session(1)),
-        Ok(VideoProfile::grid9())
+        Ok(VideoProfile::standard())
     );
     assert_eq!(
         policy.video_profile_for(session(2)),
-        Ok(VideoProfile::grid9())
+        Ok(VideoProfile::standard())
     );
 
     policy.zoom(session(1)).unwrap();
     assert_eq!(
         policy.video_profile_for(session(1)),
-        Ok(VideoProfile::solo())
+        Ok(VideoProfile::standard())
     );
     assert_eq!(
         policy.video_profile_for(session(2)),
-        Ok(VideoProfile::grid9())
+        Ok(VideoProfile::standard())
     );
 
     policy.focus(session(2)).unwrap();
     assert_eq!(
         policy.video_profile_for(session(1)),
-        Ok(VideoProfile::solo())
+        Ok(VideoProfile::standard())
     );
     assert_eq!(
         policy.video_profile_for(session(2)),
-        Ok(VideoProfile::grid9())
+        Ok(VideoProfile::standard())
     );
 }
 

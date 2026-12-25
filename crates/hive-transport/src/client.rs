@@ -875,6 +875,55 @@ impl AgentClient {
         }
     }
 
+    /// Sends `ReleaseLease` without waiting for the confirmation. Used while
+    /// tearing down a viewer: TCP preserves ordering, so even if the socket is
+    /// closed immediately afterwards the Agent processes the release before
+    /// EOF and clears the lease without arming reconnect grace.
+    pub(crate) async fn send_release_lease(&mut self) -> Result<u32, ClientError> {
+        self.ensure_usable()?;
+        let request_id = self.next_id();
+        send_control(
+            &mut self.stream,
+            request_id,
+            ControlMessage::ReleaseLease {
+                lease_epoch: self.lease_epoch.0,
+            },
+        )
+        .await?;
+        Ok(request_id)
+    }
+
+    /// Waits for the `LeaseReleased` acknowledgement matching a previously sent
+    /// `ReleaseLease` request.
+    pub(crate) async fn wait_release_ack(&mut self, request_id: u32) -> Result<(), ClientError> {
+        loop {
+            let response = self.receive().await?;
+            if !response_matches(&response, request_id) {
+                continue;
+            }
+            match response.message {
+                ControlMessage::LeaseReleased { lease_epoch }
+                    if lease_epoch == self.lease_epoch.0 =>
+                {
+                    return Ok(());
+                }
+                ControlMessage::Error { code, message } => {
+                    return Err(ClientError::Server { code, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Gracefully gives the lease back and waits for the Agent to confirm it
+    /// was removed (so the next console can connect immediately even with a
+    /// different HostId, without the 5-second reconnect grace claiming the
+    /// Agent is still occupied).
+    pub async fn release_lease(&mut self) -> Result<(), ClientError> {
+        let request_id = self.send_release_lease().await?;
+        self.wait_release_ack(request_id).await
+    }
+
     pub async fn release_all(&mut self) -> Result<(), ClientError> {
         write_frame(
             &mut self.stream,

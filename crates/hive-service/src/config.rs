@@ -174,6 +174,10 @@ fn summary_path_for(config_path: &Path) -> PathBuf {
 pub struct PresenceStatusFile {
     pub enabled: bool,
     pub controllers: usize,
+    /// True while an active controller holds the Agent's control lease, so
+    /// the local UI can lock machine name and connection password.
+    #[serde(default)]
+    pub controlled: bool,
     pub updated_unix_ms: u64,
 }
 
@@ -204,10 +208,11 @@ pub fn presence_status_path() -> PathBuf {
         .join("presence-status.json")
 }
 
-pub fn write_presence_status(controllers: usize) -> Result<()> {
+pub fn write_presence_status(controllers: usize, controlled: bool) -> Result<()> {
     let status = PresenceStatusFile {
         enabled: true,
         controllers,
+        controlled,
         updated_unix_ms: unix_time_ms(),
     };
     let bytes = serde_json::to_vec_pretty(&status).context("serialize presence status")?;
@@ -864,6 +869,7 @@ mod acl_tests {
         let fresh = PresenceStatusFile {
             enabled: true,
             controllers: 3,
+            controlled: true,
             updated_unix_ms: now,
         };
         assert!(fresh.is_fresh(10_000));

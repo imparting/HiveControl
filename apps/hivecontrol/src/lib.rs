@@ -32,6 +32,7 @@ pub async fn run_self_test() -> anyhow::Result<()> {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {

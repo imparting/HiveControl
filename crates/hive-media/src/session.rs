@@ -9,7 +9,7 @@ use hive_protocol::video::{negotiate, DisplayMode, NegotiatedVideo, VideoProfile
 use windows::Win32::Foundation::HWND;
 
 use crate::capture::Capture;
-use crate::decoder::Decoder;
+use crate::decoder::{Decoded, Decoder};
 use crate::displays::Display;
 use crate::encoder::{EncStats, Encoded, Encoder, Output};
 use crate::renderer::Renderer;
@@ -219,6 +219,12 @@ impl CaptureSession {
                 }
             }
             self.profile = profile;
+            // A static desktop produces no dirty rectangles. Without a fresh
+            // keyframe the viewer would keep the previous quality tier's
+            // picture until something moved, making quality switches look
+            // tied to motion. Force the current desktop picture through the
+            // new rate control settings immediately.
+            self.request_keyframe();
             return Ok(None);
         }
         let encoder = build_encoder(
@@ -275,6 +281,9 @@ impl CaptureSession {
                 }
             }
             self.profile = profile;
+            // Re-encode the current static desktop with the new bitrate/fps
+            // immediately instead of waiting for the next screen change.
+            self.request_keyframe();
             return Ok(ProfileSwitch::InPlace);
         }
         let device = self.capture.device.clone();
@@ -785,6 +794,10 @@ pub struct DisplaySession {
     /// One entry per visual slot; mirrored slots share the device and decoder
     /// but own distinct swap chains for independent window sizes.
     renderers: Vec<(usize, Renderer)>,
+    /// Last decoded picture and the coded size it belongs to. `ResizeBuffers`
+    /// clears the swap-chain back buffer, and a static desktop produces no new
+    /// frames, so the renderer redraws this retained surface after a resize.
+    last_frame: Option<(Decoded, (u32, u32))>,
     width: u32,
     height: u32,
     fps: u32,
@@ -835,6 +848,7 @@ impl DisplaySession {
         Ok(Self {
             decoder,
             renderers,
+            last_frame: None,
             width,
             height,
             fps,
@@ -867,15 +881,43 @@ impl DisplaySession {
     }
 
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
+        let mut resized = false;
         for (_, renderer) in &mut self.renderers {
-            renderer.resize(size)?;
+            if (size.0 != 0 && size.1 != 0) && renderer.size() != size {
+                renderer.resize(size)?;
+                resized = true;
+            }
+        }
+        if resized {
+            if let Some((decoded, video)) = self.last_frame.take() {
+                let mut result = Ok(());
+                for (_, renderer) in &mut self.renderers {
+                    if let Err(error) = renderer.draw(&decoded, video) {
+                        result = Err(error);
+                        break;
+                    }
+                }
+                self.last_frame = Some((decoded, video));
+                result?;
+            }
         }
         Ok(())
     }
 
     pub fn resize_target(&mut self, target: usize, size: (u32, u32)) -> Result<()> {
-        if let Some((_, renderer)) = self.renderers.iter_mut().find(|(slot, _)| *slot == target) {
-            renderer.resize(size)?;
+        let Some((_, renderer)) = self.renderers.iter_mut().find(|(slot, _)| *slot == target)
+        else {
+            return Ok(());
+        };
+        if size.0 == 0 || size.1 == 0 || renderer.size() == size {
+            return Ok(());
+        }
+        renderer.resize(size)?;
+        if let Some((decoded, video)) = self.last_frame.as_ref() {
+            if let Some((_, renderer)) = self.renderers.iter_mut().find(|(slot, _)| *slot == target)
+            {
+                renderer.draw(decoded, *video)?;
+            }
         }
         Ok(())
     }
@@ -883,18 +925,18 @@ impl DisplaySession {
     /// Decodes one access unit without presenting it yet. The render loop
     /// decodes a whole batch and then presents only the newest picture, like
     /// uulan, instead of doing one swap-chain Present per queued frame.
-    pub fn decode(
-        &mut self,
-        data: &[u8],
-        frame_id: u32,
-    ) -> Result<Option<crate::decoder::Decoded>> {
+    pub fn decode(&mut self, data: &[u8], frame_id: u32) -> Result<Option<Decoded>> {
         self.decoder.decode(data, frame_id)
     }
 
-    pub fn draw_decoded(&mut self, decoded: &crate::decoder::Decoded) -> Result<()> {
+    /// Presents a decoded picture on every mirrored slot and retains it for
+    /// redraws after a swap-chain resize while the remote screen is static.
+    pub fn draw_decoded(&mut self, decoded: Decoded) -> Result<()> {
+        let video = (self.width, self.height);
         for (_, renderer) in &mut self.renderers {
-            renderer.draw(decoded, (self.width, self.height))?;
+            renderer.draw(&decoded, video)?;
         }
+        self.last_frame = Some((decoded, video));
         Ok(())
     }
 
@@ -902,7 +944,7 @@ impl DisplaySession {
         let Some(decoded) = self.decode(data, frame_id)? else {
             return Ok(false);
         };
-        self.draw_decoded(&decoded)?;
+        self.draw_decoded(decoded)?;
         Ok(true)
     }
 

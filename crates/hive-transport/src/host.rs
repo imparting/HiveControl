@@ -399,7 +399,7 @@ impl HostPool {
         let display = client.display();
         self.policy
             .add_session(session_id, agent_id, label.clone(), display)?;
-        let desired_profile = self.desired_video_profile(session_id, self.sessions.len() + 1)?;
+        let desired_profile = self.desired_video_profile(session_id)?;
         let negotiated_video = match client.set_video_profile(desired_profile).await {
             Ok(applied) => applied.negotiated,
             Err(error) => {
@@ -419,9 +419,8 @@ impl HostPool {
                 stream_generation: 0,
             },
         );
-        // A new grid member can lower the quality target for every existing
-        // session (1 -> 4 -> 9). Negotiate those changes before exposing the
-        // new session to the UI.
+        // A new grid member no longer changes the quality target: all
+        // layouts share the console-selected quality preset.
         if let Err(error) = self.sync_video_profiles().await {
             self.sessions.remove(&session_id);
             let _ = self.policy.remove_session(session_id);
@@ -444,6 +443,14 @@ impl HostPool {
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             handle.client.release_all(),
+        )
+        .await;
+        // Notify the Agent that this was a deliberate disconnect so it drops
+        // the lease immediately instead of reserving it for 5 seconds and
+        // rejecting an immediate reconnect as Occupied.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            handle.client.release_lease(),
         )
         .await;
         drop(handle);
@@ -526,7 +533,7 @@ impl HostPool {
     }
 
     pub fn video_profile_for(&self, session_id: SessionId) -> Result<VideoProfile, PolicyError> {
-        self.desired_video_profile(session_id, self.sessions.len().max(1))
+        self.desired_video_profile(session_id)
     }
 
     pub async fn set_video_profile_override(
@@ -548,25 +555,15 @@ impl HostPool {
         }
     }
 
-    fn desired_video_profile(
-        &self,
-        session_id: SessionId,
-        connected_count: usize,
-    ) -> Result<VideoProfile, PolicyError> {
-        // Validates that the session exists before applying automatic policy.
+    fn desired_video_profile(&self, session_id: SessionId) -> Result<VideoProfile, PolicyError> {
+        // Validates that the session exists before applying the unified
+        // default. The console always selects one of the five shared quality
+        // presets through the override; without one, every layout falls back
+        // to the same standard profile instead of a layout-specific grid tier.
         let _automatic = self.policy.video_profile_for(session_id)?;
-        if let Some(profile) = self.video_profile_override {
-            return Ok(profile);
-        }
-        if self.policy.zoomed() == Some(session_id) || connected_count <= 1 {
-            // Match uulan's tested smooth target instead of starting a
-            // single LAN viewer at native 4K/144 fps and saturating the link.
-            Ok(VideoProfile::smooth())
-        } else if connected_count <= 4 {
-            Ok(VideoProfile::grid4_smooth())
-        } else {
-            Ok(VideoProfile::grid9_smooth())
-        }
+        Ok(self
+            .video_profile_override
+            .unwrap_or_else(VideoProfile::standard))
     }
 
     pub fn negotiated_video(&self, session_id: SessionId) -> Option<NegotiatedVideo> {
@@ -761,12 +758,72 @@ impl HostPool {
         }
     }
 
+    /// Best-effort graceful lease release for every session, used when the
+    /// console window closes. Writes are sequential but each is bounded; the
+    /// connection is then dropped, preserving TCP ordering so the Agent sees
+    /// `ReleaseLease` before EOF and does not impose its 5s reconnect grace.
+    pub async fn release_leases(&mut self) -> Result<(), PoolError> {
+        let mut first_error: Option<PoolError> = None;
+        // Phase 1: write every ReleaseLease frame first, so one slow/dead
+        // Agent cannot delay notifying the rest.
+        let mut pending: Vec<(SessionId, u32)> = Vec::new();
+        for (session, handle) in self.sessions.iter_mut() {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                handle.client.send_release_lease(),
+            )
+            .await;
+            match result {
+                Ok(Ok(request_id)) => pending.push((*session, request_id)),
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error.into());
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(PoolError::Client(ClientError::TimedOut));
+                    }
+                }
+            }
+        }
+        // Phase 2: wait for confirmations (bounded). A new console opening
+        // right after the old one closes must not race an unreleased lease.
+        for (session, request_id) in pending {
+            let Some(handle) = self.sessions.get_mut(&session) else {
+                continue;
+            };
+            let result = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                handle.client.wait_release_ack(request_id),
+            )
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if first_error.is_none() {
+                        first_error = Some(error.into());
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(PoolError::Client(ClientError::TimedOut));
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub fn input_gate(&self) -> &InputGate {
         &self.gate
     }
 
     async fn reapply_video_profile(&mut self, session_id: SessionId) -> Result<(), PoolError> {
-        let desired = self.desired_video_profile(session_id, self.sessions.len().max(1))?;
+        let desired = self.desired_video_profile(session_id)?;
         let display = self
             .sessions
             .get(&session_id)
@@ -814,10 +871,9 @@ impl HostPool {
     async fn sync_video_profiles(&mut self) -> Result<(), PoolError> {
         let mut first_error: Option<PoolError> = None;
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
-        let connected_count = ids.len().max(1);
         let hook = self.stream_switch.clone();
         for session_id in ids {
-            let desired = self.desired_video_profile(session_id, connected_count)?;
+            let desired = self.desired_video_profile(session_id)?;
             if self.sessions.get(&session_id).unwrap().desired_profile == desired {
                 continue;
             }

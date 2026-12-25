@@ -5,6 +5,7 @@ use hive_console::backend::ConnectRequest;
 use hive_console::window;
 use hive_protocol::video::DisplayMode;
 use hive_protocol::AgentId;
+use hive_service::ui_settings::{save_ui_settings, UiSettings};
 use hive_sinks::{RecordingSink, SinkKind};
 use hive_transport::client::AgentClient;
 use hive_transport::server::{serve_agent, AgentConfig, AgentVideoSource};
@@ -15,14 +16,28 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, PostMessageW, GWL_EXSTYLE, GW_CHILD, GW_HWNDNEXT,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, WM_CLOSE, WM_COMMAND, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GW_CHILD,
+    GW_HWNDNEXT, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY, WM_CLOSE, WM_COMMAND,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 // Console window tests locate their window by class within this process, so
 // they must not run concurrently with one another.
 static WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn use_default_test_settings() {
+    let path = std::env::temp_dir().join(format!(
+        "hivecontrol-window-status-test-{}.json",
+        std::process::id()
+    ));
+    std::env::set_var("HIVECONTROL_UI_SETTINGS", &path);
+    std::env::set_var("HIVECONTROL_SKIP_QUALITY_PROBE", "1");
+    let settings = UiSettings {
+        dark: Some(true),
+        ..Default::default()
+    };
+    assert!(save_ui_settings(&settings));
+}
 
 struct CloseGuard(HWND);
 
@@ -147,6 +162,7 @@ fn window_text(hwnd: HWND) -> String {
 #[ignore = "requires an interactive Windows desktop and Media Foundation video decoder"]
 fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
     let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use_default_test_settings();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -172,6 +188,7 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         },
         video_source: Some(AgentVideoSource::new(video_tx.clone())),
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = runtime.spawn(async move {
@@ -205,6 +222,21 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
             )
         });
     assert_status_overlay_is_transparent(badge);
+    assert!(
+        !unsafe { IsWindowVisible(badge).as_bool() },
+        "floating HUD must be hidden by default"
+    );
+    unsafe {
+        let _ = PostMessageW(main, WM_COMMAND, WPARAM(7201), LPARAM(0));
+    }
+    let show_deadline = Instant::now() + Duration::from_secs(2);
+    while !unsafe { IsWindowVisible(badge).as_bool() } {
+        assert!(
+            Instant::now() < show_deadline,
+            "floating HUD did not appear after selecting top-left"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         let text = window_text(badge);
@@ -259,18 +291,18 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
         "tile status badge must remain above the video tile after refreshes (badge={badge_index}, tile={tile_index})"
     );
 
-    // Exercise the real menu command path: Quality > 720p High (ID 6105).
-    // The Host must acknowledge the Agent's negotiated 1280x720@60 stream,
+    // Exercise the real command path: Quality > High (ID 7303).
+    // The Host must acknowledge the Agent's negotiated 1920x1080@60 stream,
     // update the HUD, check the selected menu item, and show it in the title.
     unsafe {
-        let _ = PostMessageW(main, WM_COMMAND, WPARAM(6105), LPARAM(0));
+        let _ = PostMessageW(main, WM_COMMAND, WPARAM(7303), LPARAM(0));
     }
     let quality_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let title = window_text(main);
         let badge_text = window_text(badge);
-        if title.contains("画质:720p 高清")
-            && badge_text.contains("1280×720")
+        if title.contains("画质:高清")
+            && badge_text.contains("1920×1080")
             && badge_text.contains("60 fps")
         {
             break;
@@ -305,27 +337,6 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
             "stream metrics disappeared after quality switch: {text:?}"
         );
         std::thread::sleep(Duration::from_millis(100));
-    }
-
-    unsafe {
-        let _ = PostMessageW(main, WM_COMMAND, WPARAM(7002), LPARAM(0));
-    }
-    let dialog = wait_for_window(w!("HiveControlConnectDialog"), Duration::from_secs(2))
-        .expect("connect dialog was not opened from the connection menu command");
-    unsafe {
-        let _ = PostMessageW(dialog, WM_CLOSE, WPARAM(0), LPARAM(0));
-    }
-    let dialog_deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let still_open = find_process_window(w!("HiveControlConnectDialog")).is_some();
-        if !still_open {
-            break;
-        }
-        assert!(
-            Instant::now() < dialog_deadline,
-            "connect dialog did not close after WM_CLOSE"
-        );
-        std::thread::sleep(Duration::from_millis(25));
     }
 
     server.abort();
@@ -370,6 +381,7 @@ fn console_creates_a_live_tile_and_status_badge_for_an_agent() {
 #[ignore = "requires an interactive Windows desktop and Media Foundation video decoder"]
 fn console_connects_immediately_after_credential_verification() {
     let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use_default_test_settings();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -396,6 +408,7 @@ fn console_connects_immediately_after_credential_verification() {
         },
         video_source: Some(AgentVideoSource::new(video_tx)),
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = runtime.spawn(async move {
@@ -460,6 +473,7 @@ fn console_connects_immediately_after_credential_verification() {
 #[ignore = "requires an interactive Windows desktop and Media Foundation video decoder"]
 fn console_shows_connection_failure_instead_of_waiting_forever() {
     let _window_test_guard = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use_default_test_settings();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -484,6 +498,7 @@ fn console_shows_connection_failure_instead_of_waiting_forever() {
         },
         video_source: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = runtime.spawn(async move {

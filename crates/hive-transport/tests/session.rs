@@ -34,6 +34,7 @@ async fn start_agent(
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let task = tokio::spawn(async move {
@@ -277,6 +278,7 @@ async fn broadcast_encoded_frames_cross_the_real_udp_video_path() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -331,6 +333,7 @@ async fn agent_survives_viewer_close_and_accepts_a_forced_reconnect() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -372,6 +375,80 @@ async fn agent_survives_viewer_close_and_accepts_a_forced_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_release_allows_immediate_non_force_reconnect() {
+    let sink = Arc::new(RecordingSink::new(SinkKind::Software));
+    let (address, server) = start_agent(sink.clone()).await;
+    let mut first = AgentClient::connect(address, "secret").await.unwrap();
+    first.send_input(&key(0x1e, true)).await.unwrap();
+    first.release_lease().await.unwrap();
+    let before = sink.snapshot().release_calls;
+    assert!(before >= 1, "releasing the lease must release held input");
+    drop(first);
+
+    // No sleep and no force flag: a different HostId must connect at once.
+    let second = tokio::time::timeout(
+        Duration::from_secs(2),
+        AgentClient::connect(address, "secret"),
+    )
+    .await
+    .expect("reconnect timed out")
+    .expect("graceful release must not leave the Agent Occupied");
+    drop(second);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn controlled_flag_tracks_active_lease_and_graceful_release() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let controlled = Arc::new(AtomicBool::new(false));
+    let config = AgentConfig {
+        agent_id: Uuid::from_u128(0x777),
+        password: "secret".into(),
+        sink: Arc::new(RecordingSink::new(SinkKind::Software)),
+        display: display(1920, 1080),
+        video_source: None,
+        sink_control: None,
+        display_control: None,
+        display_rollback_ms: 0,
+        clipboard: None,
+        machine_role: None,
+        controlled: Some(controlled.clone()),
+        logger: None,
+    };
+    let server = tokio::spawn(async move {
+        let _ = serve_agent(listener, config).await;
+    });
+    assert!(!controlled.load(Ordering::SeqCst));
+    let mut first = AgentClient::connect(address, "secret").await.unwrap();
+    assert!(
+        controlled.load(Ordering::SeqCst),
+        "active controller must mark the Agent as controlled"
+    );
+    first.release_lease().await.unwrap();
+    assert!(
+        !controlled.load(Ordering::SeqCst),
+        "graceful release must clear the controlled flag"
+    );
+    drop(first);
+
+    let second = AgentClient::connect(address, "secret").await.unwrap();
+    assert!(controlled.load(Ordering::SeqCst));
+    drop(second);
+    for _ in 0..80 {
+        if !controlled.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !controlled.load(Ordering::SeqCst),
+        "disconnect must clear the controlled flag"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sink_selection_switches_the_live_agent_backend() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -391,6 +468,7 @@ async fn sink_selection_switches_the_live_agent_backend() {
         display: display(1920, 1080),
         video_source: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -468,6 +546,7 @@ async fn display_modes_confirm_and_auto_rollback_are_enforced_by_the_agent() {
         display: hd,
         video_source: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -548,6 +627,7 @@ async fn clipboard_text_round_trips_through_the_agent_bridge() {
         display: display(1920, 1080),
         video_source: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -584,6 +664,7 @@ async fn oversize_clipboard_is_a_business_error_and_sequence_poll_skips_the_text
         display: display(1920, 1080),
         video_source: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -675,6 +756,7 @@ async fn machine_host_role_blocks_remote_control_of_this_agent() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: Some(role),
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -713,6 +795,7 @@ async fn agent_holds_the_machine_role_only_while_controlled() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: Some(role),
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -758,6 +841,7 @@ async fn repeated_udp_hello_does_not_force_periodic_keyframes() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -808,6 +892,7 @@ async fn viewer_can_request_one_immediate_keyframe() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -854,6 +939,7 @@ async fn video_profile_response_waits_until_capture_applies_the_profile() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -887,6 +973,7 @@ async fn video_profile_failure_is_reported_instead_of_claiming_success() {
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {
@@ -929,6 +1016,7 @@ async fn video_profile_applied_carries_the_replacement_encoder_first_frame_id() 
         display_rollback_ms: 0,
         clipboard: None,
         machine_role: None,
+        controlled: None,
         logger: None,
     };
     let server = tokio::spawn(async move {

@@ -3383,6 +3383,8 @@ name = "hive-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hive-media",
+ "hive-protocol",
  "hive-session",
  "serde",
  "serde_json",

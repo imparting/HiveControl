@@ -220,6 +220,10 @@ impl Renderer {
         self.tearing
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     pub fn resize(&mut self, size: (u32, u32)) -> Result<()> {
         if size.0 == 0 || size.1 == 0 || size == self.size {
             return Ok(());

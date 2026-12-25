@@ -10,8 +10,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent as InputStateEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -431,7 +433,6 @@ struct DiscoveredDevice {
 #[derive(Debug, Clone)]
 struct LocalSinkSnapshot {
     device: Option<DiscoveredDevice>,
-    online_controllers: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,6 +497,10 @@ enum UiMessage {
     PresenceFailed(String),
     RetryControllerPresence,
     LocalSinkStatus(Result<LocalSinkSnapshot, String>),
+    LocalPresenceStatus {
+        online_controllers: usize,
+        controlled: bool,
+    },
     VerifyDone(VerifiedDeviceResult),
     WorkspaceVerifyDone {
         workspace_id: Uuid,
@@ -546,6 +551,14 @@ impl Render for DragChip {
     }
 }
 
+fn format_quality_mbps(kbps: u32) -> String {
+    if kbps % 1000 == 0 {
+        (kbps / 1000).to_string()
+    } else {
+        format!("{:.1}", kbps as f32 / 1000.0)
+    }
+}
+
 pub struct MainView {
     model: UiModel,
     agent_name: Entity<InputState>,
@@ -559,6 +572,9 @@ pub struct MainView {
     discovered: Vec<DiscoveredDevice>,
     discovering: bool,
     online_controllers: usize,
+    /// True while the local Agent holds an active control lease, mirrored
+    /// from the Agent's presence handoff file. Locks name and password edits.
+    controlled: bool,
     controller_presence: Option<ControllerPresenceSession>,
     local_agent_mode: Arc<AtomicBool>,
     device_auth: HashMap<Uuid, DeviceAuthState>,
@@ -573,6 +589,9 @@ pub struct MainView {
     selected_device: Option<Uuid>,
     service_managed: bool,
     local_agent: Option<LocalAgent>,
+    ui_settings: hive_service::ui_settings::UiSettings,
+    overlay_opacity_slider: Entity<SliderState>,
+    quality_supported: [bool; hive_service::video_quality::QUALITY_PRESET_COUNT],
     _tray: Option<TrayHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -667,6 +686,33 @@ impl MainView {
             .active_workspace()
             .map(|workspace| workspace.template)
             .unwrap_or(LayoutTemplate::Two);
+        let mut ui_settings = hive_service::ui_settings::load_ui_settings();
+        ui_settings.dark = Some(model.dark);
+        let quality_supported = hive_service::video_quality::quality_supported();
+        let overlay_opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(5.)
+                .default_value(f32::from(ui_settings.overlay_opacity_percent))
+        });
+        let opacity_subscription = cx.subscribe(
+            &overlay_opacity_slider,
+            |this: &mut Self, _, event: &SliderEvent, cx| {
+                let value = match event {
+                    SliderEvent::Change(value) | SliderEvent::Release(value) => value.end(),
+                };
+                let percent = value.round().clamp(0., 100.) as u8;
+                let changed = this.ui_settings.overlay_opacity_percent != percent;
+                this.ui_settings.overlay_opacity_percent = percent;
+                if matches!(event, SliderEvent::Release(_)) {
+                    let _ = hive_service::ui_settings::save_ui_settings(&this.ui_settings);
+                }
+                if changed {
+                    cx.notify();
+                }
+            },
+        );
 
         let (messages, mut receiver) = futures_mpsc::unbounded();
         cx.spawn_in(window, async move |this, cx| {
@@ -691,6 +737,7 @@ impl MainView {
             discovered: Vec::new(),
             discovering: false,
             online_controllers: 0,
+            controlled: false,
             controller_presence: None,
             local_agent_mode,
             device_auth: HashMap::new(),
@@ -705,8 +752,11 @@ impl MainView {
             selected_device: None,
             service_managed,
             local_agent: None,
+            ui_settings,
+            overlay_opacity_slider,
+            quality_supported,
             _tray: tray,
-            _subscriptions: vec![password_subscription],
+            _subscriptions: vec![password_subscription, opacity_subscription],
         };
 
         if view.model.agent_enabled && !view.service_managed {
@@ -739,6 +789,7 @@ impl MainView {
     fn set_agent_enabled(&mut self, enabled: bool) {
         self.model.agent_enabled = enabled;
         self.local_agent_mode.store(enabled, Ordering::SeqCst);
+        self.controlled = false;
         if enabled {
             self.online_controllers = 0;
         }
@@ -857,7 +908,12 @@ impl MainView {
             self.model.status_message = "本机被控进程已退出".into();
             self.start_controller_presence();
         }
-        if self.model.agent_enabled && !matches!(&message, UiMessage::LocalSinkStatus(_)) {
+        if self.model.agent_enabled
+            && !matches!(
+                &message,
+                UiMessage::LocalSinkStatus(_) | UiMessage::LocalPresenceStatus { .. }
+            )
+        {
             return;
         }
         match message {
@@ -946,7 +1002,7 @@ impl MainView {
                     std::thread::Builder::new()
                         .name("hive-presence-retry".into())
                         .spawn(move || {
-                            std::thread::sleep(Duration::from_secs(2));
+                            std::thread::sleep(Duration::from_secs(1));
                             let _ = messages.unbounded_send(UiMessage::RetryControllerPresence);
                         })
                         .ok();
@@ -957,11 +1013,19 @@ impl MainView {
                     self.start_controller_presence();
                 }
             }
+            UiMessage::LocalPresenceStatus {
+                online_controllers,
+                controlled,
+            } => {
+                if self.model.agent_enabled {
+                    self.online_controllers = online_controllers;
+                    self.controlled = controlled;
+                }
+            }
             UiMessage::LocalSinkStatus(result) => {
                 if self.model.agent_enabled {
                     match result {
                         Ok(snapshot) => {
-                            self.online_controllers = snapshot.online_controllers;
                             self.model.agent_sink = match snapshot.device {
                                 Some(device) => device
                                     .sink_status
@@ -1228,22 +1292,44 @@ impl MainView {
             cx.notify();
             return;
         }
-        let name = self.agent_name.read(cx).value().trim().to_owned();
-        let name = if name.is_empty() {
-            default_machine_name()
+        // While a controller holds this Agent's lease the machine name and
+        // connection password are locked. Re-check the handoff file instead of
+        // trusting only the last probe so a click racing the lock cannot slip
+        // a change through.
+        let controlled_now =
+            self.model.agent_enabled && (self.controlled || local_agent_controlled_now());
+        if controlled_now && enabled {
+            self.alert_notice = Some("本机正在被远程控制，无法修改本机名称和连接密码".into());
+            self.launch_notice = None;
+            cx.notify();
+            return;
+        }
+        let (name, password, listen) = if controlled_now {
+            // Turning the Agent off is still allowed, but preserve the saved
+            // identity and secret instead of reading the locked form fields.
+            // `read_config_for_ui` also works when the service-owned config is
+            // root-only and only its non-secret summary is readable.
+            let current = read_config_for_ui().config;
+            (current.name, None, current.listen)
         } else {
-            name
+            let name = self.agent_name.read(cx).value().trim().to_owned();
+            let name = if name.is_empty() {
+                default_machine_name()
+            } else {
+                name
+            };
+            let password_value = self.agent_password.read(cx).value().to_string();
+            let password = password_update_value(
+                self.agent_password_changed,
+                self.agent_password_known,
+                self.agent_password_set,
+                password_value,
+            );
+            (name, password, self.agent_listen.clone())
         };
-        let password_value = self.agent_password.read(cx).value().to_string();
-        let password = password_update_value(
-            self.agent_password_changed,
-            self.agent_password_known,
-            self.agent_password_set,
-            password_value,
-        );
         let update = AgentConfigUpdate {
             enabled,
-            listen: self.agent_listen.clone(),
+            listen,
             name: name.clone(),
             password,
         };
@@ -1787,7 +1873,8 @@ impl MainView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.model.dark = !this.model.dark;
                             theme::apply(this.model.dark, Some(window), cx);
-                            theme::save_dark_preference(this.model.dark);
+                            this.ui_settings.dark = Some(this.model.dark);
+                            let _ = hive_service::ui_settings::save_ui_settings(&this.ui_settings);
                             cx.notify();
                         })),
                 ),
@@ -1910,7 +1997,8 @@ impl MainView {
         let discovering = self.discovering;
         let devices = self.discovered.clone();
         let console_running = self.console_running;
-        let agent_fields_disabled = !agent_enabled;
+        let controlled = self.controlled;
+        let agent_fields_disabled = !agent_enabled || controlled;
         let online_controllers = self.online_controllers;
 
         let toggle = if agent_enabled {
@@ -2125,7 +2213,9 @@ impl MainView {
                                             div()
                                                 .text_sm()
                                                 .text_color(theme.muted_foreground)
-                                                .child(if agent_enabled {
+                                                .child(if agent_enabled && controlled {
+                                                    "本机正在被远程控制：本机名称和连接密码已锁定，断开控制连接后可修改。"
+                                                } else if agent_enabled {
                                                     "已开启。启动、状态变化、定时心跳和关闭时都会向局域网广播本机状态。"
                                                 } else {
                                                     "当前为控制端模式。下方被控配置保留但已禁用；点击「开启被控」可切换。"
@@ -2166,7 +2256,13 @@ impl MainView {
                                 .child(
                                     Button::new("save-agent")
                                         .primary()
-                                        .label(if agent_enabled { "保存设置" } else { "被控已禁用" })
+                                        .label(if controlled {
+                                            "被控中已锁定"
+                                        } else if agent_enabled {
+                                            "保存设置"
+                                        } else {
+                                            "被控已禁用"
+                                        })
                                         .disabled(agent_fields_disabled)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.apply_agent_settings(this.model.agent_enabled, cx);
@@ -2974,6 +3070,136 @@ impl MainView {
     fn settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let controller_enabled = !self.model.agent_enabled;
+        let unsupported_names: Vec<&str> = hive_service::video_quality::QUALITY_PRESETS
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.quality_supported[*index])
+            .map(|(_, preset)| preset.name)
+            .collect();
+        let probe_summary = if unsupported_names.is_empty() {
+            "启动检测：当前设备支持全部 5 档画质。".to_owned()
+        } else {
+            format!(
+                "启动检测：当前设备可能不支持 {}，已在控制窗口自动禁用。",
+                unsupported_names.join("、")
+            )
+        };
+        let quality_rows: Vec<AnyElement> = hive_service::video_quality::QUALITY_PRESETS
+            .iter()
+            .enumerate()
+            .map(|(index, preset)| {
+                let visible = self.ui_settings.quality.visible[index];
+                let supported = self.quality_supported[index];
+                let profile = preset.profile;
+                let spec_text = if supported {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                let spec = |text: String| {
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(spec_text)
+                        .child(text)
+                };
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Checkbox::new(("quality-visible", index))
+                                    .label("控制窗口显示")
+                                    .checked(visible)
+                                    .disabled(!controller_enabled || !supported)
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        this.ui_settings.quality.visible[index] = *checked;
+                                        let _ = hive_service::ui_settings::save_ui_settings(
+                                            &this.ui_settings,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(preset.name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if supported {
+                                        theme.success
+                                    } else {
+                                        theme.danger
+                                    })
+                                    .child(if supported {
+                                        "启动检测可用"
+                                    } else {
+                                        "启动检测：当前设备可能不支持，已禁用"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(spec(format!(
+                                "分辨率 {} × {}",
+                                profile.max_width, profile.max_height
+                            )))
+                            .child(spec(format!("帧率 {} fps", profile.max_fps)))
+                            .child(spec(format!(
+                                "码率上限 {} Mbps",
+                                format_quality_mbps(profile.max_kbps)
+                            ))),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let field_controls: Vec<AnyElement> = (0..hive_service::ui_settings::OVERLAY_FIELD_COUNT)
+            .map(|index| {
+                let checked = self.ui_settings.overlay_fields.enabled(index);
+                Checkbox::new(("overlay-field", index))
+                    .label(hive_service::ui_settings::OVERLAY_FIELD_LABELS[index])
+                    .checked(checked)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        this.ui_settings.overlay_fields.set(index, *checked);
+                        let _ = hive_service::ui_settings::save_ui_settings(&this.ui_settings);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let sample_lines = [
+            "名称: PC-Work-01",
+            "分辨率: 1920×1080",
+            "编码: H.264",
+            "FPS: 30 fps",
+            "延迟: 12 ms",
+            "码率: 2.3 Mbit/s",
+            "重放: KM04 硬件",
+        ];
+        let preview_lines: Vec<&str> = (0..hive_service::ui_settings::OVERLAY_FIELD_COUNT)
+            .filter(|index| self.ui_settings.overlay_fields.enabled(*index))
+            .map(|index| sample_lines[index])
+            .collect();
+        let preview_opacity = f32::from(self.ui_settings.overlay_opacity_percent) / 100.0;
         v_flex()
             .size_full()
             .overflow_y_scrollbar()
@@ -2987,7 +3213,7 @@ impl MainView {
                     .child(page_heading(
                         "设置",
                         if controller_enabled {
-                            "视频档位、热键和保存位置"
+                            "画质档位、浮框、热键和保存位置"
                         } else {
                             "被控端模式：控制端专属设置已禁用，原配置保留"
                         },
@@ -3007,22 +3233,103 @@ impl MainView {
                         group(&theme)
                             .p_4()
                             .gap_3()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("默认视频档位（控制端）"))
-                            .child(info_row(
-                                "1 路 / 放大",
-                                "自动：1080p · 30 fps · 3 Mbit/s 上限",
-                                &theme,
-                            ))
-                            .child(info_row(
-                                "4 宫格预览",
-                                "自动：720p · 30 fps · 3 Mbit/s/路",
-                                &theme,
-                            ))
-                            .child(info_row(
-                                "9 宫格预览",
-                                "自动：540p · 30 fps · 2 Mbit/s/路",
-                                &theme,
-                            )),
+                            .child(div().font_weight(FontWeight::MEDIUM).child("画质档位（控制端）"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("5 档画质统一用于所有布局与单机/多机/放大视图。每档的分辨率、帧率与码率固定，控制窗口以 ButtonGroup 供用户选择；勾选“控制窗口显示”决定哪些档位出现。软件启动时会短暂检测本机编解码能力，可能不支持的档位会自动禁用。"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(probe_summary),
+                            )
+                            .children(quality_rows),
+                    )
+                    .child(
+                        group(&theme)
+                            .p_4()
+                            .gap_3()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("控制窗口浮框"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("显示项目与背景透明度修改后实时同步到控制窗口；浮框位置在控制窗口标题栏选择（隐藏 / 左上 / 右上 / 左下 / 右下）。"),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap_4()
+                                    .children(field_controls),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(div().text_sm().child("背景透明度"))
+                                    .child(
+                                        div()
+                                            .w(px(260.))
+                                            .child(Slider::new(&self.overlay_opacity_slider)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(48.))
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "{}%",
+                                                self.ui_settings.overlay_opacity_percent
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("预览（左暗右亮背景，实际效果以控制窗口为准）"),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(132.))
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        h_flex()
+                                            .size_full()
+                                            .child(div().flex_1().h_full().bg(rgb(0x1b2028)))
+                                            .child(div().flex_1().h_full().bg(rgb(0xd9dde3))),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .absolute()
+                                            .right(px(10.))
+                                            .top(px(10.))
+                                            .gap(px(2.))
+                                            .p_2()
+                                            .rounded(px(6.))
+                                            .bg(theme.popover.opacity(preview_opacity))
+                                            .border_1()
+                                            .border_color(theme.input)
+                                            .text_xs()
+                                            .text_color(theme.popover_foreground)
+                                            .when(preview_lines.is_empty(), |element| {
+                                                element.child("未选择显示项目")
+                                            })
+                                            .children(preview_lines.into_iter().map(|line| {
+                                                div().child(line)
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
                         group(&theme)
@@ -3436,6 +3743,32 @@ fn start_local_sink_probe(
     sender: futures_mpsc::UnboundedSender<UiMessage>,
     enabled: Arc<AtomicBool>,
 ) {
+    // The presence handoff file is cheap to read, so poll it on its own fast
+    // thread: the controlled lock (name/password disabled) must react within
+    // a fraction of a second rather than wait for the slower loopback device
+    // discovery probe.
+    let presence_sender = sender.clone();
+    let presence_enabled = Arc::clone(&enabled);
+    std::thread::Builder::new()
+        .name("hive-local-presence-probe".into())
+        .spawn(move || loop {
+            if presence_enabled.load(Ordering::SeqCst) {
+                let presence = hive_service::config::read_presence_status()
+                    .filter(|status| status.enabled && status.is_fresh(10_000));
+                let message = UiMessage::LocalPresenceStatus {
+                    online_controllers: presence
+                        .as_ref()
+                        .map(|status| status.controllers)
+                        .unwrap_or(0),
+                    controlled: presence.as_ref().is_some_and(|status| status.controlled),
+                };
+                if presence_sender.unbounded_send(message).is_err() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        })
+        .ok();
     std::thread::Builder::new()
         .name("hive-local-sink-probe".into())
         .spawn(move || loop {
@@ -3448,7 +3781,7 @@ fn start_local_sink_probe(
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(1));
         })
         .ok();
 }
@@ -3478,14 +3811,13 @@ fn probe_local_sink() -> Result<LocalSinkSnapshot, String> {
             displays: agent.reply.displays,
             sink_status: agent.reply.sink_status,
         });
-    let online_controllers = hive_service::config::read_presence_status()
+    Ok(LocalSinkSnapshot { device })
+}
+
+fn local_agent_controlled_now() -> bool {
+    hive_service::config::read_presence_status()
         .filter(|status| status.enabled && status.is_fresh(10_000))
-        .map(|status| status.controllers)
-        .unwrap_or(0);
-    Ok(LocalSinkSnapshot {
-        device,
-        online_controllers,
-    })
+        .is_some_and(|status| status.controlled)
 }
 
 async fn verify_credentials_async(address: &str, password: &str) -> VerifyOutcome {
